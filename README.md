@@ -74,3 +74,7 @@ Full query syntax is documented in [crates/quickfind-proto/QUERY-SYNTAX.md](crat
 - **Open files:** Sizes of files currently held open for writing (e.g. active logs or databases) update in the index once the handle closes, matching NTFS USN journal semantics and Everything.
 - **Memory:** about 55 bytes per file (≈128 MB for 2.3 M files). Sizes are exact up to 1 TiB; dates are kept to the second (1970–2106). Turning off date created saves about 9 MB more: run `quickfind-service --date-created off` in an admin terminal (it restarts the service; `dc:` and sorting by date created then stop working). `--date-created on` turns it back on and rereads the drives once.
 - **Non-NTFS drives:** FAT32, exFAT, and drives inaccessible to `SYSTEM` (such as per-user virtual cloud drives) are skipped and listed in `qf --status`.
+
+## License
+
+Copyright (c) 2026 TimWJT. All rights reserved. The source is public to read and review; see [LICENSE](LICENSE).
