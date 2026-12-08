@@ -99,11 +99,11 @@ fn service(cli: &args::Cli) -> ExitCode {
     let print = |w: &mut BufWriter<_>, row: &quickfind_proto::Row| -> io::Result<()> {
         if cli.json { write_json(w, row) } else { writeln!(w, "{}", row.path_lossy()) }
     };
-    for row in &pins {
+    let max = r.max as usize;
+    for row in pins.iter().take(max) {
         let _ = print(&mut w, row);
         shown += 1;
     }
-    let max = r.max as usize;
     let res = conn.query(r, |row| {
         if pins.iter().any(|p| quickfind_client::frecency::eq_path(&p.path, &row.path)) {
             return Ok(());
@@ -125,7 +125,7 @@ fn service(cli: &args::Cli) -> ExitCode {
         w.flush()
     })();
     if cli.stats {
-        eprintln!("{} matches, {} shown, {:.2} ms in the service", group(header.total), header.returned, header.elapsed_us as f64 / 1000.0);
+        eprintln!("{} matches, {} shown, {:.2} ms in the service", group(header.total), shown, header.elapsed_us as f64 / 1000.0);
     }
     ExitCode::SUCCESS
 }

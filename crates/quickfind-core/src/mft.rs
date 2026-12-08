@@ -265,7 +265,7 @@ fn collect_data_runs_in_record(
         } else if attr_type == ATTR_ATTRIBUTE_LIST
             && let Some(exts) = ext_records.as_deref_mut()
         {
-            collect_attr_list_refs(attr, |t| t == ATTR_DATA, exts, read_clusters);
+            collect_attr_list_refs(attr, |t, _| t == ATTR_DATA, exts, read_clusters);
         }
 
         at += attr_len;
@@ -481,7 +481,7 @@ fn parse_record_attrs(
                 if let Some(exts) = ext_records.as_deref_mut() {
                     collect_attr_list_refs(
                         attr,
-                        |t| matches!(t, ATTR_STANDARD_INFORMATION | ATTR_FILE_NAME | ATTR_DATA),
+                        |t, vcn| matches!(t, ATTR_STANDARD_INFORMATION | ATTR_FILE_NAME) || (t == ATTR_DATA && vcn == 0),
                         exts,
                         read_clusters,
                     );
@@ -505,7 +505,7 @@ fn resident_value(attr: &[u8]) -> Option<&[u8]> {
 
 fn collect_attr_list_refs(
     attr: &[u8],
-    want_type: impl Fn(u32) -> bool,
+    want_type: impl Fn(u32, u64) -> bool,
     out: &mut Vec<u64>,
     read_clusters: &mut impl FnMut(&[DataRun], usize) -> Option<Vec<u8>>,
 ) {
@@ -520,11 +520,12 @@ fn collect_attr_list_refs(
         if attr.len() < 56 {
             return;
         }
-        let real_size = u64_at(attr, 48) as usize;
+        let real_size_u64 = u64_at(attr, 48);
         let runs_off = u16_at(attr, 32) as usize;
-        if real_size == 0 || real_size > (16 << 20) || runs_off >= attr.len() {
+        if real_size_u64 == 0 || real_size_u64 > (16 << 20) || runs_off >= attr.len() {
             return;
         }
+        let real_size = real_size_u64 as usize;
         let runs = parse_data_runs(&attr[runs_off..]);
         let Some(buf) = read_clusters(&runs, real_size) else {
             return;
@@ -541,11 +542,12 @@ fn collect_attr_list_refs(
             break;
         }
         let entry_name_len = list_bytes[pos + 6];
+        let starting_vcn = u64_at(list_bytes, pos + 8);
         let rec_ref = u64_at(list_bytes, pos + 16) & 0x0000_FFFF_FFFF_FFFF;
 
-        // For $DATA, only unnamed stream's first extent (lowest_vcn == 0) carries real_size
+        // For $DATA, only unnamed stream's first extent (starting_vcn == 0) carries real_size
         // (unless we're collecting $MFT's own data runs, where every extent matters).
-        let keep = want_type(entry_type) && (entry_type != ATTR_DATA || entry_name_len == 0);
+        let keep = want_type(entry_type, starting_vcn) && (entry_type != ATTR_DATA || entry_name_len == 0);
         if keep {
             out.push(rec_ref);
         }

@@ -63,6 +63,7 @@ jobs:
         run: |
           # A fixed Inno Setup version, so a new one can't change the installer unnoticed.
           choco install innosetup --version 6.7.1 -y --no-progress --allow-downgrade
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           $sig = Get-AuthenticodeSignature $iscc
           if ($sig.Status -ne 'Valid') { throw "ISCC.exe signature is $($sig.Status)" }

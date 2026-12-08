@@ -22,7 +22,14 @@ pub fn pinned(conn: &mut Conn, table: &Frecency, r: &QueryRequest, page: &[Row])
     if !applies(r) {
         return Ok(Vec::new());
     }
-    let cands = table.candidates(&r.text, r.options.regex, r.options.match_case, frecency::now(), frecency::MAX_PINS);
+    let cands = table.candidates(
+        &r.text,
+        r.options.regex,
+        r.options.match_case,
+        r.options.match_path,
+        frecency::now(),
+        frecency::MAX_PINS.min(r.max as usize),
+    );
     let mut out = Vec::new();
     for path in cands {
         if let Some(row) = page.iter().find(|row| eq_path(&row.path, &path)) {
@@ -46,7 +53,9 @@ fn confirm(conn: &mut Conn, r: &QueryRequest, path: &[u8]) -> Result<Option<Row>
     }
     let mut q = r.clone();
     q.text = format!("\"{p}\" {}", r.text);
-    q.max = 64; // the path is a substring match, so longer paths (or nested dirs) can come back too
+    // PathAsc guarantees the exact path `p` sorts before any longer descendant path `p\...`.
+    q.sort = Sort::PathAsc;
+    q.max = 1;
     q.offset = 0;
     q.options.fuzzy = false;
     let mut found = None;

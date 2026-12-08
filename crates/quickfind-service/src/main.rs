@@ -154,7 +154,16 @@ fn start() -> Result<(std::sync::Arc<engine::Engine>, pipe::Server), String> {
     std::thread::Builder::new()
         .name("load".into())
         .spawn(move || {
-            e.load();
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.load()));
+            if let Err(payload) = loaded {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                log(&format!("load thread panicked ({msg}); exiting so Windows restarts the service"));
+                std::process::exit(1);
+            }
             // Periodic snapshot while running.
             while !e.is_stopping() {
                 for _ in 0..300 {

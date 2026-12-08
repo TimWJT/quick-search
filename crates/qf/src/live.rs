@@ -125,7 +125,10 @@ fn rounds_inner(ix: &RwLock<Index>, base: &Path, tag: &str, rounds: u32) -> std:
         ok &= *v.last().unwrap() < TARGET;
     }
     match folder {
-        Some(d) => println!("{:<14} {:>6} {:>8.2}", "folder rename", 1, d.as_secs_f64() * 1000.0),
+        Some(d) => {
+            println!("{:<14} {:>6} {:>8.2}", "folder rename", 1, d.as_secs_f64() * 1000.0);
+            ok &= d < TARGET;
+        }
         None => println!("folder rename: the child's path never changed"),
     }
     match size_upd {

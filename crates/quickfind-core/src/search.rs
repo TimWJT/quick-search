@@ -80,10 +80,11 @@ impl TimeCtx {
                 };
                 let mut utc = local;
                 unsafe {
-                    let _ = TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc);
-                    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-                    if SystemTimeToFileTime(&utc, &mut ft) != 0 {
-                        return ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                    if TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) != 0 {
+                        let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                        if SystemTimeToFileTime(&utc, &mut ft) != 0 {
+                            return ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                        }
                     }
                 }
                 civil_to_filetime_utc(y, m, d)

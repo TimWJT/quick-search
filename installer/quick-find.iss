@@ -67,14 +67,13 @@ Type: files; Name: "{app}\*.old"
 const
   WindowMutex = 'Local\QuickFind.Window';
   EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
-// Closes a running Quick Find window and stops the QuickFind service before replacing files.
-function InitializeSetup: Boolean;
+procedure StopRunningAppAndService;
 var
   Dir: String;
   Code, Waited: Integer;
 begin
-  Result := True;
   Dir := ExpandConstant('{autopf}\QuickFind');
   if RegQueryStringValue(HKLM, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1'), 'InstallLocation', Dir) then
     Dir := RemoveBackslashUnlessRoot(Dir);
@@ -91,6 +90,31 @@ begin
 
   // Stop the Windows service if it is running so quickfind-service.exe can be overwritten.
   Exec(ExpandConstant('{sys}\net.exe'), 'stop QuickFind', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// Runs right before files are copied (not before the wizard starts, so cancelling leaves
+// any running Quick Find untouched).
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningAppAndService;
+  Result := '';
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Code, Waited: Integer;
+  AppExe: String;
+begin
+  Result := True;
+  AppExe := ExpandConstant('{app}\quickfind.exe');
+  if FileExists(AppExe) then
+    Exec(AppExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Waited := 0;
+  while CheckForMutexes(WindowMutex) and (Waited < 10000) do
+  begin
+    Sleep(250);
+    Waited := Waited + 250;
+  end;
 end;
 
 procedure EnvAddPath(Path: String);
@@ -137,5 +161,8 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
     EnvRemovePath(ExpandConstant('{app}'));
+    RegDeleteValue(HKCU, RunKey, 'QuickFind');
+  end;
 end;

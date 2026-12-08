@@ -15,9 +15,9 @@ use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, H
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAP, BLENDFUNCTION, BeginPaint, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
     ClientToScreen, CreateCompatibleDC, CreateFontIndirectW, DT_END_ELLIPSIS, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FW_BOLD, FillRect, GetMonitorInfoW, GetObjectW, GetSysColor, GetSysColorBrush, HBITMAP, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, EndPaint, FW_BOLD, FillRect, GetMonitorInfoW, GetObjectW, GetSysColor, GetSysColorBrush, HALFTONE, HBITMAP,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,7 +26,7 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_RETURN, VK_SHIFT, VK_UP,
+    VK_ESCAPE, VK_F1, VK_F4, VK_F5, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
@@ -58,6 +58,7 @@ const TIMER_SEARCH: usize = 1;
 const TIMER_PREVIEW: usize = 2;
 const TIMER_UPDATE_INIT: usize = 3;
 const TIMER_UPDATE_DAILY: usize = 4;
+const TIMER_TOAST: usize = 5;
 const HOTKEY_ID: i32 = 1;
 
 const CMD_SHOW: usize = 1001;
@@ -65,9 +66,11 @@ const CMD_AUTOSTART: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
 const CMD_EXIT: usize = 1004;
 const CMD_UPDATE: usize = 1005;
+const CMD_HELP: usize = 1006;
 
 const UPDATE_INIT_DELAY_MS: u32 = 30_000;
 const UPDATE_DAILY_MS: u32 = 24 * 60 * 60 * 1000;
+const TOAST_MS: u32 = 2_000;
 
 enum UpdateEvent {
     Checked { manual: bool, result: Result<Option<Version>, String> },
@@ -102,6 +105,7 @@ struct App {
     taskbar_created: u32,
 
     generation: u64,
+    loaded_generation: u64,
     req: QueryRequest,
     sort: Sort,
     rows: Vec<Row>,
@@ -166,6 +170,11 @@ pub fn run() {
         let _mutex = windows::Win32::System::Threading::CreateMutexW(None, true, w!("Local\\QuickFind.Window"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !tray_only && let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
                 let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
             return;
@@ -231,8 +240,8 @@ pub fn run() {
         SetTimer(Some(hwnd), TIMER_UPDATE_DAILY, UPDATE_DAILY_MS, None);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_KEYDOWN && global_key(hwnd, msg.wParam.0 as u16) {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && global_key(hwnd, msg.wParam.0 as u16) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -263,7 +272,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             .unwrap_or_default()
         };
         let edit = child(WS_EX_CLIENTEDGE, w!("EDIT"), WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT, hwnd);
-        let cue = wide("Search file and folder names. Try ext:pdf, dm:today, size:>10mb");
+        let cue = wide("Search files & folders (Alt+D to focus · F1 for shortcuts & filters)");
         send(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         let list = child(
             WS_EX_CLIENTEDGE,
@@ -337,6 +346,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             hotkey: String::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             generation: 0,
+            loaded_generation: 0,
             req: QueryRequest::default(),
             sort: Sort::Relevance,
             rows: Vec::new(),
@@ -601,7 +611,7 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     };
     let tip = if hotkey.is_empty() { "Quick Find".to_owned() } else { format!("Quick Find ({hotkey})") };
     let t = wide(&tip);
-    let n = t.len().min(nid.szTip.len());
+    let n = t.len().min(nid.szTip.len().saturating_sub(1));
     nid.szTip[..n].copy_from_slice(&t[..n]);
     nid
 }
@@ -633,6 +643,7 @@ fn tray_menu(hwnd: HWND) {
         let show_label = wide(&if hotkey.is_empty() { "Show Quick Find".to_owned() } else { format!("Show Quick Find\t{hotkey}") });
         let auto = wide("Start with Windows");
         let settings_label = wide("Edit settings…");
+        let help_label = wide("Shortcuts & filters…\tF1");
         let update_label = wide(&match (avail, busy) {
             (_, true) => "Checking for updates…".to_owned(),
             (Some(v), false) => format!("Install update v{v}…"),
@@ -643,6 +654,7 @@ fn tray_menu(hwnd: HWND) {
         let checked = if settings::autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | checked, CMD_AUTOSTART, PCWSTR(auto.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(settings_label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_HELP, PCWSTR(help_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let update_flags = if busy { MF_STRING | MF_GRAYED } else { MF_STRING };
         let _ = AppendMenuW(menu, update_flags, CMD_UPDATE, PCWSTR(update_label.as_ptr()));
@@ -665,9 +677,9 @@ fn show_update_balloon(hwnd: HWND, version: Version) {
     nid.dwInfoFlags = NIIF_INFO;
     let title = wide("Quick Find update available");
     let body = wide(&format!("Version {version} is ready. Click here or right-click the tray icon to install."));
-    let tn = title.len().min(nid.szInfoTitle.len());
+    let tn = title.len().min(nid.szInfoTitle.len().saturating_sub(1));
     nid.szInfoTitle[..tn].copy_from_slice(&title[..tn]);
-    let bn = body.len().min(nid.szInfo.len());
+    let bn = body.len().min(nid.szInfo.len().saturating_sub(1));
     nid.szInfo[..bn].copy_from_slice(&body[..bn]);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -677,7 +689,38 @@ fn show_update_balloon(hwnd: HWND, version: Version) {
 fn msg_box(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let t = wide(text);
     let cap = wide("Quick Find");
-    unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(cap.as_ptr()), flags) }
+    unsafe {
+        let owner = if IsWindowVisible(hwnd).as_bool() { Some(hwnd) } else { None };
+        MessageBoxW(owner, PCWSTR(t.as_ptr()), PCWSTR(cap.as_ptr()), flags | MB_SETFOREGROUND)
+    }
+}
+
+fn show_help(hwnd: HWND) {
+    const HELP: &str = "\
+Keyboard Shortcuts
+  Ctrl+Alt+F           Show / hide Quick Find from anywhere
+  Alt+D / Ctrl+L / K   Focus search box & select all
+  Tab / Shift+Tab      Switch between search box and results
+  Enter                Open selected file or folder
+  Ctrl+Enter           Show in File Explorer
+  Ctrl+Shift+T         Open terminal in selected folder
+  Ctrl+C               Copy full path(s)
+  Ctrl+Shift+C         Copy folder path(s)
+  Ctrl+Shift+N         Copy file name(s)
+  Ctrl+1 .. Ctrl+9     Open result #1–#9 immediately
+  Ctrl+P / Alt+P       Toggle preview pane
+  Alt+Enter            File properties
+  Esc                  Clear search (press again to hide)
+  Ctrl+W               Hide to tray
+
+Query Filters
+  ext:pdf;docx         Filter by extension
+  file: / folder:      Files or folders only
+  size:>100mb          Size filter (b, kb, mb, gb)
+  dm:today / dc:<7d    Date modified / created (today, 7d, 2026-01..)
+  !word                Exclude matches
+  regex:pattern        Regular expression";
+    msg_box(hwnd, HELP, MB_OK | MB_ICONINFORMATION);
 }
 
 fn start_update_check(hwnd: HWND, manual: bool) {
@@ -702,13 +745,7 @@ fn start_update_check(hwnd: HWND, manual: bool) {
 }
 
 fn prompt_and_install_update(hwnd: HWND, version: Version) {
-    let msg = format!(
-        "Quick Find v{version} is available (you have v{}).\n\nDownload and install it now? Windows will ask for administrator permission to update the service.",
-        updater::current()
-    );
-    if msg_box(hwnd, &msg, MB_YESNO | MB_ICONINFORMATION) != IDYES {
-        return;
-    }
+    // Hold `update_busy` across the modal MessageBoxW so timers / tray clicks can't re-enter.
     let Some(slot) = with(|a| {
         if a.update_busy {
             return None;
@@ -719,6 +756,14 @@ fn prompt_and_install_update(hwnd: HWND, version: Version) {
     .flatten() else {
         return;
     };
+    let msg = format!(
+        "Quick Find v{version} is available (you have v{}).\n\nDownload and install it now? Windows will ask for administrator permission to update the service.",
+        updater::current()
+    );
+    if msg_box(hwnd, &msg, MB_YESNO | MB_ICONINFORMATION) != IDYES {
+        with(|a| a.update_busy = false);
+        return;
+    }
     let h = hwnd.0 as isize;
     std::thread::spawn(move || {
         let result = updater::download(version);
@@ -816,7 +861,7 @@ fn start_search(_hwnd: HWND) {
 /// Asks for the next page once the list scrolls near the end of what's loaded.
 fn maybe_load_more(upto: usize) {
     with(|a| {
-        if a.recent || a.loading_more || a.error.is_some() || (a.fetched as u64) >= a.total {
+        if a.recent || a.loading_more || a.loaded_generation != a.generation || a.error.is_some() || (a.fetched as u64) >= a.total {
             return;
         }
         if upto + 100 < a.rows.len() {
@@ -852,7 +897,11 @@ fn apply_batch(b: Batch) {
                 b.rows.into_iter().filter(|r| !pins.iter().any(|p| quickfind_client::frecency::eq_path(&p.path, &r.path))).collect();
             a.rows.extend(fresh);
             a.fetched += b.fetched;
+            if b.error.is_none() {
+                a.total = if b.fetched == 0 { a.fetched as u64 } else { b.total };
+            }
         } else if b.error.is_none() || b.recent {
+            a.loaded_generation = b.generation;
             a.rows = b.rows;
             a.pinned = b.pinned;
             a.fetched = b.fetched;
@@ -1059,14 +1108,85 @@ fn open_selected(in_folder: bool) {
     }
 }
 
-fn copy_paths(rows: &[usize]) {
+fn flash_status(text: &str) {
+    let Some((hwnd, status)) = with(|a| (a.hwnd, a.status)) else { return };
+    let msg = wide(text);
+    send(status, SB_SETTEXTW, 0, msg.as_ptr() as isize);
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_TOAST, TOAST_MS, None);
+    }
+}
+
+fn copy_raw_paths(paths: &[Vec<u8>]) {
     let Some(hwnd) = with(|a| a.hwnd) else { return };
-    let text: Vec<String> = paths_of(rows).iter().map(|p| quickfind_proto::wtf8::to_string_lossy(p).into_owned()).collect();
+    let text: Vec<String> = paths.iter().map(|p| quickfind_proto::wtf8::to_string_lossy(p).into_owned()).collect();
     if !text.is_empty() && shell::copy_text(hwnd, &text.join("\r\n")) {
-        let msg = wide(&if text.len() == 1 { "Copied the path".to_owned() } else { format!("Copied {} paths", text.len()) });
-        if let Some(status) = with(|a| a.status) {
-            send(status, SB_SETTEXTW, 0, msg.as_ptr() as isize);
+        flash_status(&if text.len() == 1 { "Copied full path".to_owned() } else { format!("Copied {} paths", text.len()) });
+    }
+}
+
+fn copy_paths(rows: &[usize]) {
+    copy_raw_paths(&paths_of(rows));
+}
+
+fn copy_folder_paths(paths: &[Vec<u8>]) {
+    let Some(hwnd) = with(|a| a.hwnd) else { return };
+    let text: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let s = quickfind_proto::wtf8::to_string_lossy(p);
+            let (_, folder) = fmt::split_path(&s);
+            if folder.is_empty() { s.into_owned() } else { folder.to_owned() }
+        })
+        .collect();
+    if !text.is_empty() && shell::copy_text(hwnd, &text.join("\r\n")) {
+        flash_status(&if text.len() == 1 { "Copied folder path".to_owned() } else { format!("Copied {} folder paths", text.len()) });
+    }
+}
+
+fn copy_names(rows: &[usize]) {
+    let Some(hwnd) = with(|a| a.hwnd) else { return };
+    let text: Vec<String> = paths_of(rows)
+        .iter()
+        .map(|p| {
+            let s = quickfind_proto::wtf8::to_string_lossy(p);
+            let (name, _) = fmt::split_path(&s);
+            name.to_owned()
+        })
+        .collect();
+    if !text.is_empty() && shell::copy_text(hwnd, &text.join("\r\n")) {
+        flash_status(&if text.len() == 1 { "Copied file name".to_owned() } else { format!("Copied {} file names", text.len()) });
+    }
+}
+
+fn open_terminal_for_paths(paths: &[Vec<u8>]) {
+    let Some(hwnd) = with(|a| a.hwnd) else { return };
+    if let Some(p) = paths.first()
+        && shell::open_terminal(hwnd, p)
+    {
+        hide(hwnd);
+    }
+}
+
+fn open_row(index: usize) {
+    let Some((hwnd, path)) = with(|a| a.rows.get(index).map(|r| (a.hwnd, r.path.clone()))).flatten() else {
+        return;
+    };
+    if shell::open(hwnd, &path) {
+        with(|a| a.worker.send(Job::Opened(path)));
+        hide(hwnd);
+    }
+}
+
+fn handle_escape(hwnd: HWND) {
+    let Some(edit) = with(|a| a.edit) else { return };
+    if !search_text(edit).is_empty() {
+        unsafe {
+            let _ = SetWindowTextW(edit, PCWSTR::null());
+            let _ = SetFocus(Some(edit));
         }
+    } else {
+        hide(hwnd);
     }
 }
 
@@ -1103,7 +1223,9 @@ fn show_context_menu(at: Option<POINT>) {
                 with(|a| a.worker.send(Job::Opened(paths[0].clone())));
             }
         }
-        Picked::CopyPath => copy_paths(&rows),
+        Picked::CopyPath => copy_raw_paths(&paths),
+        Picked::CopyFolder => copy_folder_paths(&paths),
+        Picked::OpenTerminal => open_terminal_for_paths(&paths),
         Picked::Shell => start_search(hwnd), // it may have renamed or deleted something
         Picked::Nothing => {}
     }
@@ -1122,8 +1244,8 @@ fn custom_draw(cd: &mut NMLVCUSTOMDRAW) -> LRESULT {
         CDDS_PREPAINT => LRESULT(CDRF_NOTIFYITEMDRAW as isize),
         CDDS_ITEMPREPAINT => {
             let row = cd.nmcd.dwItemSpec;
-            let bold = with(|a| (row < a.pinned && !a.recent).then_some(a.bold_font)).flatten();
-            match bold {
+            let font = with(|a| if row < a.pinned && !a.recent { a.bold_font } else { a.font });
+            match font {
                 Some(f) => unsafe {
                     SelectObject(cd.nmcd.hdc, HGDIOBJ(f.0));
                     LRESULT(CDRF_NEWFONT as isize)
@@ -1163,6 +1285,7 @@ fn request_preview() {
         }
         let Some(row) = target else {
             a.preview_row = None;
+            a.preview_generation += 1;
             if let Some(old) = a.shown_preview.take().and_then(|p| p.bitmap) {
                 unsafe {
                     let _ = DeleteObject(old.into());
@@ -1182,6 +1305,7 @@ fn request_preview() {
         if target.is_none() {
             unsafe {
                 let _ = SetWindowTextW(text, PCWSTR::null());
+                let _ = ShowWindow(text, SW_HIDE);
                 let _ = InvalidateRect(Some(preview), None, true);
             }
         }
@@ -1270,6 +1394,7 @@ unsafe fn paint_preview(hwnd: HWND, hdc: HDC) {
         SetBkMode(hdc, TRANSPARENT);
         let line_h = px(dpi, 20);
         let mut y = l.details.top;
+        let mut old_font: Option<HGDIOBJ> = None;
         for (i, (text, strong)) in lines.iter().enumerate() {
             // An empty Vec's pointer is dangling, and DrawTextW with an ellipsis flag reads
             // through it anyway (crashed in USER32).
@@ -1277,7 +1402,10 @@ unsafe fn paint_preview(hwnd: HWND, hdc: HDC) {
                 y += line_h;
                 continue;
             }
-            SelectObject(hdc, HGDIOBJ(if *strong { bold.0 } else { font.0 }));
+            let prev = SelectObject(hdc, HGDIOBJ(if *strong { bold.0 } else { font.0 }));
+            if old_font.is_none() {
+                old_font = Some(prev);
+            }
             SetTextColor(hdc, COLORREF(GetSysColor(if i == 0 { COLOR_WINDOWTEXT } else { COLOR_GRAYTEXT })));
             let mut r = RECT { left: l.details.left, top: y, right: l.details.right, bottom: y + line_h };
             let mut w: Vec<u16> = text.encode_utf16().collect();
@@ -1285,10 +1413,13 @@ unsafe fn paint_preview(hwnd: HWND, hdc: HDC) {
             DrawTextW(hdc, &mut w, &mut r, DT_SINGLELINE | DT_NOPREFIX | ellipsis);
             y += line_h;
         }
+        if let Some(prev) = old_font {
+            SelectObject(hdc, prev);
+        }
     }
 }
 
-/// Draws a 32-bit thumbnail centered in `area`, keeping its alpha.
+/// Draws a thumbnail centered in `area`, preserving alpha for 32-bit bitmaps.
 unsafe fn draw_bitmap(hdc: HDC, bmp: HBITMAP, area: RECT) {
     unsafe {
         let mut bm = BITMAP::default();
@@ -1304,8 +1435,16 @@ unsafe fn draw_bitmap(hdc: HDC, bmp: HBITMAP, area: RECT) {
         let (x, y) = (area.left + (aw - w) / 2, area.top + (ah - h) / 2);
         let mem = CreateCompatibleDC(Some(hdc));
         let old = SelectObject(mem, bmp.into());
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = AlphaBlend(hdc, x, y, w, h, mem, 0, 0, bm.bmWidth, bm.bmHeight, blend);
+        if bm.bmBitsPixel == 32 {
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = AlphaBlend(hdc, x, y, w, h, mem, 0, 0, bm.bmWidth, bm.bmHeight, blend);
+        } else {
+            let prev_mode = SetStretchBltMode(hdc, HALFTONE);
+            let _ = StretchBlt(hdc, x, y, w, h, Some(mem), 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+            if prev_mode != 0 {
+                let _ = SetStretchBltMode(hdc, windows::Win32::Graphics::Gdi::STRETCH_BLT_MODE(prev_mode));
+            }
+        }
         SelectObject(mem, old);
         let _ = DeleteDC(mem);
     }
@@ -1313,37 +1452,90 @@ unsafe fn draw_bitmap(hdc: HDC, bmp: HBITMAP, area: RECT) {
 
 // ---- Keys -------------------------------------------------------------------------------
 
-/// Keys that work anywhere in the window. Returns true if handled.
+/// Keys that work anywhere in the window (browser-style address bar + quick actions).
 fn global_key(hwnd: HWND, vk: u16) -> bool {
     let ctrl = key_down(VK_CONTROL);
-    let Some(edit) = with(|a| a.edit) else {
+    let alt = key_down(VK_MENU);
+    let shift = key_down(VK_SHIFT);
+    let Some((edit, list)) = with(|a| (a.edit, a.list)) else {
         return false;
     };
-    match (vk, ctrl) {
-        (k, true) if k == b'L' as u16 || k == b'F' as u16 => {
-            unsafe {
-                let _ = SetFocus(Some(edit));
-            }
-            send(edit, EM_SETSEL, 0, -1);
-            true
+    // Focus search box & select all: Alt+D, Ctrl+L, Ctrl+F, Ctrl+K, F4
+    if (alt && !ctrl && vk == b'D' as u16)
+        || (ctrl && !alt && !shift && matches!(vk as u8, b'L' | b'F' | b'K'))
+        || (!ctrl && !alt && vk == VK_F4.0)
+    {
+        unsafe {
+            let _ = SetFocus(Some(edit));
         }
-        (k, false) if k == VK_F4.0 => {
-            unsafe {
-                let _ = SetFocus(Some(edit));
-            }
-            send(edit, EM_SETSEL, 0, -1);
-            true
-        }
-        (k, true) if k == b'P' as u16 => {
-            toggle_preview();
-            true
-        }
-        (k, false) if k == VK_F5.0 => {
-            start_search(hwnd);
-            true
-        }
-        _ => false,
+        send(edit, EM_SETSEL, 0, -1);
+        return true;
     }
+    // Hide window: Ctrl+W (browser close-tab muscle memory)
+    if ctrl && !alt && !shift && vk == b'W' as u16 {
+        hide(hwnd);
+        return true;
+    }
+    // Toggle preview: Ctrl+P or Alt+P
+    if (ctrl ^ alt) && !shift && vk == b'P' as u16 {
+        toggle_preview();
+        return true;
+    }
+    // Copy folder path(s): Ctrl+Shift+C
+    if ctrl && shift && !alt && vk == b'C' as u16 {
+        copy_folder_paths(&paths_of(&selected_rows(true)));
+        return true;
+    }
+    // Copy file name(s): Ctrl+Shift+N
+    if ctrl && shift && !alt && vk == b'N' as u16 {
+        copy_names(&selected_rows(true));
+        return true;
+    }
+    // Open terminal in selected folder: Ctrl+Shift+T
+    if ctrl && shift && !alt && vk == b'T' as u16 {
+        open_terminal_for_paths(&paths_of(&selected_rows(true)));
+        return true;
+    }
+    // Quick-open result #1..#9: Ctrl+1..9 or Alt+1..9
+    if (ctrl ^ alt) && !shift && (b'1' as u16..=b'9' as u16).contains(&vk) {
+        open_row((vk - b'1' as u16) as usize);
+        return true;
+    }
+    // Tab / Shift+Tab: smoothly cycle between search box and results list
+    if !ctrl && !alt && vk == VK_TAB.0 {
+        let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focused == edit {
+            focus_list(0);
+        } else {
+            unsafe {
+                let _ = SetFocus(Some(edit));
+            }
+            send(edit, EM_SETSEL, 0, -1);
+        }
+        return true;
+    }
+    // Refresh search: F5
+    if !ctrl && !alt && vk == VK_F5.0 {
+        start_search(hwnd);
+        return true;
+    }
+    // Shortcuts & filters help: F1
+    if !ctrl && !alt && vk == VK_F1.0 {
+        show_help(hwnd);
+        return true;
+    }
+    // `/` in results list jumps back to the search box (like web search pages)
+    if !ctrl && !alt && !shift && vk == 0xBF {
+        let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focused == list {
+            unsafe {
+                let _ = SetFocus(Some(edit));
+            }
+            send(edit, EM_SETSEL, 0, -1);
+            return true;
+        }
+    }
+    false
 }
 
 /// Moves focus from the search box into the list, selecting row `row`.
@@ -1393,7 +1585,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                 }
                 if vk == VK_ESCAPE.0 {
                     if let Some(hwnd) = with(|a| a.hwnd) {
-                        hide(hwnd);
+                        handle_escape(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -1447,7 +1639,7 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                 }
                 if vk == VK_ESCAPE.0 {
                     if let Some(hwnd) = with(|a| a.hwnd) {
-                        hide(hwnd);
+                        handle_escape(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -1573,6 +1765,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             );
                         }
                     }
+                    CMD_HELP => show_help(hwnd),
                     CMD_UPDATE => {
                         if let Some(v) = with(|a| a.available_update).flatten() {
                             prompt_and_install_update(hwnd, v);
@@ -1603,6 +1796,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     TIMER_UPDATE_DAILY => {
                         start_update_check(hwnd, false);
+                    }
+                    TIMER_TOAST => {
+                        let _ = KillTimer(Some(hwnd), wp.0);
+                        update_status();
                     }
                     _ => {}
                 }
@@ -1714,15 +1911,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = DestroyIcon(a.tray_icon);
                         a.tray_icon = HICON::default();
                     }
-                    for f in [a.font, a.big_font, a.bold_font, a.mono_font] {
-                        let _ = DeleteObject(f.into());
-                    }
                     if let Some(bmp) = a.shown_preview.take().and_then(|p| p.bitmap) {
                         let _ = DeleteObject(bmp.into());
                     }
                 });
                 PostQuitMessage(0);
                 return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                // Delete fonts after child controls have been destroyed.
+                with(|a| {
+                    for f in [&mut a.font, &mut a.big_font, &mut a.bold_font, &mut a.mono_font] {
+                        if !f.0.is_null() {
+                            let _ = DeleteObject((*f).into());
+                            *f = HFONT::default();
+                        }
+                    }
+                });
             }
             _ => {
                 if with(|a| a.taskbar_created).is_some_and(|m| m != 0 && m == msg) {

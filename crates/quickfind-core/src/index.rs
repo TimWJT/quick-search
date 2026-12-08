@@ -847,7 +847,7 @@ impl Index {
     pub(crate) fn noise(&self) -> &[u64] {
         self.noise.get_or_init(|| {
             let n = self.flags.len();
-            // 0 unknown, 1 clean, 2 noise
+            // 0 unknown, 1 clean, 2 noise, 3 visiting (breaks parent cycles in O(cycle length))
             let mut state = vec![0u8; n];
             let mut stack = Vec::new();
             for e in 0..n as u32 {
@@ -866,9 +866,7 @@ impl Index {
                         state[i] = 1; // a volume root
                         break;
                     }
-                    if stack.len() > n {
-                        break; // a parent cycle in a damaged index: stop
-                    }
+                    state[i] = 3;
                     stack.push(x);
                     x = p;
                 }

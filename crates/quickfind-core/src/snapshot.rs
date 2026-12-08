@@ -284,7 +284,11 @@ impl Index {
             let i = e as usize;
             e >= body_start && e < compacted_end && flags[i] & F_MOVED != 0 && !std::mem::replace(&mut seen[i], true)
         });
-        if !moved_ok || !extra_links.iter().all(|(&(v, _), l)| (v as usize) < nvol && l.iter().all(|&e| id_ok(e))) {
+        let body_ok = (body_start..compacted_end).all(|e| {
+            let i = e as usize;
+            parent[i] != NONE && ((flags[i] & F_MOVED != 0) == seen[i])
+        });
+        if !moved_ok || !body_ok || !extra_links.iter().all(|(&(v, _), l)| (v as usize) < nvol && l.iter().all(|&e| id_ok(e))) {
             return Err(bad("entry lists"));
         }
 

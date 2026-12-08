@@ -2,7 +2,7 @@
 //! properties, show Explorer's own right-click menu for it, or drag it into another app.
 //! Everything goes through the shell as the signed-in user; the service is never involved.
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, w};
 
 use crate::fmt::{wide, wide_wtf8};
 
@@ -50,6 +50,43 @@ pub fn properties(hwnd: HWND, path: &[u8]) {
     }
 }
 
+/// Opens a terminal (Windows Terminal if available, else PowerShell) in `path` (or its parent folder).
+pub fn open_terminal(hwnd: HWND, path: &[u8]) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let w = wide_wtf8(path);
+    let os = OsString::from_wide(&w[..w.len().saturating_sub(1)]);
+    let p = std::path::Path::new(&os);
+    let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+    let dir_w: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    unsafe {
+        let wt = ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            w!("wt.exe"),
+            w!("-d ."),
+            PCWSTR(dir_w.as_ptr()),
+            SW_SHOWNORMAL,
+        );
+        if wt.0 as isize > 32 {
+            return true;
+        }
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            w!("powershell.exe"),
+            w!("-NoExit"),
+            PCWSTR(dir_w.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+            > 32
+    }
+}
+
 /// Puts `text` on the clipboard.
 pub fn copy_text(hwnd: HWND, text: &str) -> bool {
     let w = wide(text);
@@ -58,17 +95,24 @@ pub fn copy_text(hwnd: HWND, text: &str) -> bool {
             return false;
         }
         let _ = EmptyClipboard();
-        let ok = (|| {
-            let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2).ok()?;
+        let ok = if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
             let dst = GlobalLock(mem) as *mut u16;
             if dst.is_null() {
-                return None;
+                let _ = windows::Win32::Foundation::GlobalFree(Some(mem));
+                false
+            } else {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+                let _ = GlobalUnlock(mem);
+                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_ok() {
+                    true
+                } else {
+                    let _ = windows::Win32::Foundation::GlobalFree(Some(mem));
+                    false
+                }
             }
-            std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
-            let _ = GlobalUnlock(mem);
-            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).ok()
-        })()
-        .is_some();
+        } else {
+            false
+        };
         let _ = CloseClipboard();
         ok
     }
@@ -131,6 +175,8 @@ thread_local! {
 /// Our own items, above Explorer's. Explorer's commands start at [`SHELL_FIRST`].
 pub const CMD_OPEN_FOLDER: u32 = 1;
 pub const CMD_COPY_PATH: u32 = 2;
+pub const CMD_COPY_FOLDER: u32 = 3;
+pub const CMD_OPEN_TERMINAL: u32 = 4;
 const SHELL_FIRST: u32 = 100;
 const SHELL_LAST: u32 = 0x7FFF;
 
@@ -140,17 +186,26 @@ pub enum Picked {
     Nothing,
     OpenFolder,
     CopyPath,
+    CopyFolder,
+    OpenTerminal,
     /// Explorer ran one of its own commands (open, delete, rename…).
     Shell,
 }
 
 /// Shows Explorer's right-click menu for `paths` (which must share a folder; others are left
-/// out) at `at` (screen coordinates; the cursor if `None`), with our two items on top.
+/// out) at `at` (screen coordinates; the cursor if `None`), with our items on top.
 pub fn context_menu(hwnd: HWND, paths: &[&[u8]], at: Option<POINT>, extended: bool) -> Picked {
     let Some(first) = paths.first() else {
         return Picked::Nothing;
     };
-    let parent = |p: &[u8]| String::from_utf8_lossy(p).rsplit_once('\\').map(|(f, _)| f.to_lowercase());
+    // Drive roots like `C:\` belong to "This PC", distinct from files inside `C:\`.
+    let parent = |p: &[u8]| -> Option<String> {
+        let s = String::from_utf8_lossy(p);
+        if s.ends_with('\\') {
+            return Some(String::new());
+        }
+        s.rsplit_once('\\').map(|(f, _)| f.to_lowercase())
+    };
     let folder_of_first = parent(first);
     let same: Vec<&[u8]> = paths.iter().copied().filter(|p| parent(p) == folder_of_first).collect();
     let pidls = Pidls::new(&same);
@@ -179,11 +234,15 @@ pub fn context_menu(hwnd: HWND, paths: &[&[u8]], at: Option<POINT>, extended: bo
         };
         let flags = CMF_NORMAL | if extended { CMF_EXTENDEDVERBS } else { CMF_NORMAL };
         let _ = cm.QueryContextMenu(menu, 0, SHELL_FIRST, SHELL_LAST, flags);
-        let folder_label = wide("Open folder location");
-        let copy_label = wide(if children.len() > 1 { "Copy full paths" } else { "Copy full path" });
+        let folder_label = wide("Open folder location\tCtrl+Enter");
+        let term_label = wide("Open terminal here\tCtrl+Shift+T");
+        let copy_label = wide(if children.len() > 1 { "Copy full paths\tCtrl+C" } else { "Copy full path\tCtrl+C" });
+        let copy_dir_label = wide("Copy folder path\tCtrl+Shift+C");
         let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, CMD_OPEN_FOLDER as usize, PCWSTR(folder_label.as_ptr()));
-        let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, CMD_COPY_PATH as usize, PCWSTR(copy_label.as_ptr()));
-        let _ = InsertMenuW(menu, 2, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, CMD_OPEN_TERMINAL as usize, PCWSTR(term_label.as_ptr()));
+        let _ = InsertMenuW(menu, 2, MF_BYPOSITION | MF_STRING, CMD_COPY_PATH as usize, PCWSTR(copy_label.as_ptr()));
+        let _ = InsertMenuW(menu, 3, MF_BYPOSITION | MF_STRING, CMD_COPY_FOLDER as usize, PCWSTR(copy_dir_label.as_ptr()));
+        let _ = InsertMenuW(menu, 4, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
 
         ACTIVE.with(|a| *a.borrow_mut() = Some(ActiveMenu { cm2: cm.cast().ok(), cm3: cm.cast().ok() }));
         let pt = at.unwrap_or_else(|| {
@@ -198,6 +257,8 @@ pub fn context_menu(hwnd: HWND, paths: &[&[u8]], at: Option<POINT>, extended: bo
             0 => Picked::Nothing,
             CMD_OPEN_FOLDER => Picked::OpenFolder,
             CMD_COPY_PATH => Picked::CopyPath,
+            CMD_COPY_FOLDER => Picked::CopyFolder,
+            CMD_OPEN_TERMINAL => Picked::OpenTerminal,
             c if c >= SHELL_FIRST => {
                 let info = CMINVOKECOMMANDINFO {
                     cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
@@ -219,6 +280,7 @@ pub fn context_menu(hwnd: HWND, paths: &[&[u8]], at: Option<POINT>, extended: bo
 /// Forwards a menu message to the open context menu. Returns `Some(result)` if it took it.
 pub fn forward_menu_message(msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::WM_MENUCHAR;
     ACTIVE.with(|a| {
         let a = a.borrow();
         let m = a.as_ref()?;
@@ -228,8 +290,8 @@ pub fn forward_menu_message(msg: u32, wparam: usize, lparam: isize) -> Option<is
                 if cm3.HandleMenuMsg2(msg, WPARAM(wparam), LPARAM(lparam), Some(&mut res)).is_ok() {
                     return Some(res.0);
                 }
-            }
-            if let Some(cm2) = &m.cm2
+            } else if msg != WM_MENUCHAR
+                && let Some(cm2) = &m.cm2
                 && cm2.HandleMenuMsg(msg, WPARAM(wparam), LPARAM(lparam)).is_ok()
             {
                 return Some(0);

@@ -307,8 +307,24 @@ fn parse_point(v: &str, filter: &str) -> Result<DatePoint, QueryError> {
     }
     let y = num(parts[0], 1601, 9999, "year")? as u16;
     let m = parts.get(1).map(|s| num(s, 1, 12, "month")).transpose()?.map(|x| x as u8);
-    let d = parts.get(2).map(|s| num(s, 1, 31, "day")).transpose()?.map(|x| x as u8);
+    let d = match (m, parts.get(2)) {
+        (Some(month), Some(s)) => {
+            let max_d = days_in_month(y, month);
+            Some(num(s, 1, max_d as u32, "day")? as u8)
+        }
+        _ => None,
+    };
     Ok(DatePoint::Abs { y, m, d })
+}
+
+fn days_in_month(y: u16, m: u8) -> u8 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 31,
+    }
 }
 
 fn parse_date(v: &str, filter: &str) -> Result<MetaSpec, QueryError> {
@@ -437,8 +453,11 @@ impl Query {
                     k @ ("file" | "files" | "folder" | "folders") => {
                         let files = k.starts_with("file") != negate;
                         q.kind = if files { Kind::Files } else { Kind::Folders };
-                        if !value.is_empty() {
-                            q.add_word(value, false, case, opts.match_path)?;
+                        if !value.is_empty() && q.add_word(value, false, case, opts.match_path)? {
+                            if !fuzzy_words.is_empty() {
+                                fuzzy_words.push(' ');
+                            }
+                            fuzzy_words.push_str(&value.to_lowercase());
                         }
                         continue;
                     }

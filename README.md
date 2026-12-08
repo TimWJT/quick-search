@@ -50,10 +50,11 @@ To uninstall (admin PowerShell):
 Launch `C:\Program Files\QuickFind\quickfind.exe` (or `--tray` to start minimized to the tray).
 
 - **Global hotkey:** `Ctrl+Alt+F` (Claude's desktop app takes `Ctrl+Alt+Space`; change it with `hotkey=` in `%LOCALAPPDATA%\QuickFind\window.ini`, e.g. `hotkey=Alt+Space`; note that plain `Alt+Space` takes over Windows' own window menu in every app while Quick Find runs)
-- **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` · **Properties:** `Alt+Enter`
-- **Copy path(s):** `Ctrl+C` · **Select all:** `Ctrl+A` · **Toggle preview:** `Ctrl+P` · **Focus search box:** `Ctrl+L` / `Ctrl+F` / `F4` · **Hide:** `Esc`
-- **Right-click:** Explorer's native context menu with *Open folder location* and *Copy full path* on top; drag-and-drop directly into Explorer or other apps.
-- **Tray menu:** Show, Start with Windows (`HKCU\...\Run`), Edit settings, Check for updates, Exit.
+- **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` · **Open terminal here:** `Ctrl+Shift+T` · **Properties:** `Alt+Enter` · **Quick-open #1–#9:** `Ctrl+1`..`Ctrl+9` (or `Alt+1`..`Alt+9`)
+- **Copy:** `Ctrl+C` (full path) · `Ctrl+Shift+C` (folder path) · `Ctrl+Shift+N` (file name) · **Select all:** `Ctrl+A`
+- **Navigation (browser-style):** `Alt+D` / `Ctrl+L` / `Ctrl+F` / `Ctrl+K` / `F4` / `/` (focus search box & select all) · `Tab` / `Shift+Tab` (switch box ↔ results) · `Ctrl+P` / `Alt+P` (toggle preview) · `F1` (shortcuts & filters cheatsheet) · `Esc` (clear search, press again to hide) · `Ctrl+W` (hide to tray)
+- **Right-click:** Explorer's native context menu with *Open folder location*, *Open terminal here*, *Copy full path*, and *Copy folder path* on top; drag-and-drop directly into Explorer or other apps.
+- **Tray menu:** Show, Start with Windows (`HKCU\...\Run`), Edit settings, Shortcuts & filters, Check for updates, Exit.
 
 ### Command Line (`qf.exe`)
 

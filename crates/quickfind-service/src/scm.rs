@@ -131,34 +131,64 @@ fn open_service(scm: &Sc) -> Result<Option<Sc>, String> {
     if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST { Ok(None) } else { Err(os_err("can't open the service")) }
 }
 
-fn state(svc: &Sc) -> u32 {
+fn state(svc: &Sc) -> Result<u32, String> {
     let mut s: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    unsafe { QueryServiceStatus(svc.0, &mut s) };
-    s.dwCurrentState
+    if unsafe { QueryServiceStatus(svc.0, &mut s) } == 0 {
+        return Err(os_err("can't query the service state"));
+    }
+    Ok(s.dwCurrentState)
 }
 
-/// Stops the service and waits up to 30 s.
+/// Stops the service and waits up to 30 s. Retries `ControlService` if the service is still
+/// in `SERVICE_START_PENDING` (when it does not yet accept stop controls).
 fn stop_service(svc: &Sc) -> Result<(), String> {
-    if state(svc) == SERVICE_STOPPED {
+    const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: u32 = 1061;
+    const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+    if state(svc)? == SERVICE_STOPPED {
         return Ok(());
     }
     let mut s: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut s) };
+    let mut sent = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut s) } != 0;
+    if !sent {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_SERVICE_NOT_ACTIVE {
+            return Ok(());
+        }
+        if err != ERROR_SERVICE_CANNOT_ACCEPT_CTRL {
+            return Err(os_err("can't stop the service"));
+        }
+    }
     let until = Instant::now() + Duration::from_secs(30);
-    while state(svc) != SERVICE_STOPPED {
+    loop {
+        let st = state(svc)?;
+        if st == SERVICE_STOPPED {
+            return Ok(());
+        }
         if Instant::now() > until {
             return Err("the service didn't stop within 30 s".into());
         }
+        if !sent && st != SERVICE_START_PENDING {
+            if unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut s) } != 0 {
+                sent = true;
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_SERVICE_NOT_ACTIVE {
+                    return Ok(());
+                }
+                if err != ERROR_SERVICE_CANNOT_ACCEPT_CTRL {
+                    return Err(os_err("can't stop the service"));
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 /// Stops and starts the service if it is running. `Ok(false)`: not installed or not running.
 pub fn restart_if_running() -> Result<bool, String> {
     let scm = open_scm()?;
     let Some(svc) = open_service(&scm)? else { return Ok(false) };
-    if state(&svc) == SERVICE_STOPPED {
+    if state(&svc)? == SERVICE_STOPPED {
         return Ok(false);
     }
     stop_service(&svc)?;

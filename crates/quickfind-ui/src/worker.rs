@@ -172,10 +172,13 @@ fn recent(table: &Frecency, generation: u64) -> Batch {
         if rows.len() >= RECENT {
             break;
         }
-        let Ok(p) = std::str::from_utf8(&e.path) else {
-            continue;
+        let w = crate::fmt::wide_wtf8(&e.path);
+        let os = {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&w[..w.len().saturating_sub(1)])
         };
-        let Ok(m) = std::fs::metadata(p) else {
+        let Ok(m) = std::fs::metadata(&os) else {
             continue;
         };
         rows.push(Row {

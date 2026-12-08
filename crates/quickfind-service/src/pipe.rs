@@ -13,6 +13,8 @@
 
 use std::fs::File;
 use std::io;
+use std::mem::ManuallyDrop;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +26,7 @@ use std::time::{Duration, Instant};
 use quickfind_proto::PIPE_NAME;
 use quickfind_proto::wire::{WireError, read_frame, write_frame};
 use quickfind_proto::{ErrorCode, ErrorReply, Request, Response, limits};
-use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX};
@@ -37,7 +39,12 @@ use windows_sys::Win32::System::Pipes::{
 use crate::engine::{Engine, Reply};
 use crate::log;
 
-pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)";
+/// DACL: SYSTEM and Administrators full control; Authenticated Users read/write data +
+/// attributes + READ_CONTROL + SYNCHRONIZE (`0x0012019b`), explicitly OMITTING
+/// `FILE_CREATE_PIPE_INSTANCE` (`0x0004`, which `GW` would include) so non-admins cannot
+/// attach a second server instance to the pipe while the service is running.
+pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;AU)S:(ML;;NW;;;ME)";
+const WAKE_ACCESS: u32 = 0x0010_0003; // FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE
 pub const MAX_CLIENTS: usize = 32;
 pub const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -77,8 +84,9 @@ impl Server {
         if let Some(t) = self.listener.take() {
             while !t.is_finished() {
                 unsafe { CancelSynchronousIo(t.as_raw_handle() as HANDLE) };
-                // Also wake ConnectNamedPipe by connecting once ourselves.
-                let _ = std::fs::OpenOptions::new().read(true).write(true).open(&self.name);
+                // Also wake ConnectNamedPipe by connecting once ourselves with SECURITY_ANONYMOUS
+                // so SYSTEM never offers an impersonation token on the wakeup connection.
+                let _ = std::fs::OpenOptions::new().access_mode(WAKE_ACCESS).security_qos_flags(0).open(&self.name);
                 std::thread::sleep(Duration::from_millis(10));
             }
             let _ = t.join();
@@ -88,6 +96,21 @@ impl Server {
 
 struct Pipe(HANDLE);
 unsafe impl Send for Pipe {}
+
+impl Pipe {
+    fn into_file(self) -> File {
+        let me = ManuallyDrop::new(self);
+        unsafe { File::from_raw_handle(me.0 as _) }
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
 
 fn create_instance(name: &str, first: bool) -> io::Result<Pipe> {
     let mut sd = std::ptr::null_mut();
@@ -156,7 +179,7 @@ fn listen(name: &str, first: Pipe, engine: &Arc<Engine>, stop: &AtomicBool) {
         };
         let ok = unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         // From here the File owns (and closes) the handle.
-        let file = unsafe { File::from_raw_handle(pipe.0 as _) };
+        let file = pipe.into_file();
         if !ok || stop.load(Ordering::SeqCst) {
             continue;
         }
@@ -296,7 +319,7 @@ mod tests {
     /// client connects.
     fn connect(name: &str) -> File {
         for _ in 0..400 {
-            match std::fs::OpenOptions::new().read(true).write(true).open(name) {
+            match std::fs::OpenOptions::new().access_mode(0x0012_0003).open(name) {
                 Ok(f) => return f,
                 Err(e) if e.raw_os_error() == Some(231) => std::thread::sleep(Duration::from_millis(5)),
                 Err(e) => panic!("{e}"),

@@ -105,7 +105,6 @@ impl Drop for Volume {
 }
 
 unsafe impl Send for Volume {}
-unsafe impl Sync for Volume {}
 
 /// A volume's USN journal, from `FSCTL_QUERY_USN_JOURNAL`.
 #[derive(Debug, Clone, Copy)]
@@ -348,7 +347,9 @@ impl Volume {
             let run_bytes = run.clusters.saturating_mul(bpc).min(max_bytes - bytes_processed);
             let Some(lcn) = run.lcn else {
                 let total_sparse = carry.len() as u64 + run_bytes;
+                let rem = (total_sparse % rec_size as u64) as usize;
                 carry.clear();
+                carry.resize(rem, 0);
                 bytes_processed += run_bytes;
                 rec_num += total_sparse / rec_size as u64;
                 continue;
@@ -563,8 +564,13 @@ pub fn read_drive(drive: &str) -> Result<DriveRecords, LoadError> {
         read: Duration::ZERO,
     };
     let keep_ctime = date_created();
+    let mut name_overflow = false;
     let (_, rec0_fixup) = vol
         .read_mft(|frn, parent, name, attrs, size, mtime, ctime| {
+            let Ok(end) = u32::try_from(r.names.len().saturating_add(name.len())) else {
+                name_overflow = true;
+                return;
+            };
             r.frns.push(frn);
             r.parents.push(parent);
             r.attrs.push(attrs);
@@ -574,9 +580,12 @@ pub fn read_drive(drive: &str) -> Result<DriveRecords, LoadError> {
                 r.ctimes.push(ctime);
             }
             r.names.extend_from_slice(name);
-            r.ends.push(r.names.len() as u32);
+            r.ends.push(end);
         })
         .map_err(LoadError::Io)?;
+    if name_overflow {
+        return Err(LoadError::Io(io::Error::other("drive names exceed 4 GiB limit")));
+    }
     r.rec0_fixup = rec0_fixup;
     r.handle = Some(vol);
     r.read = t.elapsed();
@@ -613,7 +622,6 @@ pub fn load_drives(index: &mut Index, drives: &[String]) -> Vec<Result<LoadStats
         let hs: Vec<_> = drives.iter().map(|d| s.spawn(move || read_drive(d))).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(LoadError::Io(io::Error::other("reader thread panicked"))))).collect()
     });
-    let t = Instant::now();
     let mut out = Vec::with_capacity(drives.len());
     for (d, r) in drives.iter().zip(read) {
         out.push(r.and_then(|mut recs| {
@@ -636,6 +644,7 @@ pub fn load_drives(index: &mut Index, drives: &[String]) -> Vec<Result<LoadStats
             Ok(stats)
         }));
     }
+    let t = Instant::now();
     index.compact();
     // Spread the compaction over the drives' build times.
     let n = out.iter().filter(|r| r.is_ok()).count().max(1) as u32;
@@ -650,6 +659,32 @@ pub fn load_drive(index: &mut Index, drive: &str) -> Result<LoadStats, LoadError
     load_drives(index, &[drive.to_owned()]).pop().unwrap()
 }
 
+/// Reads and enriches all USN journal records from `start` up to now without holding any index lock.
+fn collect_journal_catch_up(handle: &Volume, mut pos: JournalPos) -> Result<(Vec<Change>, JournalPos), u32> {
+    let geom = handle.ntfs_volume_data().ok();
+    let mut buf = vec![0u64; 1 << 13]; // 64 KiB, aligned
+    let mut changes = Vec::new();
+    let mut all = Vec::new();
+    loop {
+        let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8) };
+        let got = handle.read_journal(pos, false, out)?;
+        changes.clear();
+        let Some(next) = usn::parse_journal(&out[..got], &mut changes) else {
+            return Ok((all, pos));
+        };
+        let (enriched, _) = match &geom {
+            Some(g) if !changes.is_empty() => usn::enrich_changes(&changes, |rec| handle.read_mft_record(rec, g)),
+            _ => (std::mem::take(&mut changes), 0),
+        };
+        all.extend(enriched);
+        let prev = pos.next_usn;
+        pos = JournalPos { id: pos.id, next_usn: next };
+        if next == prev || got <= 8 {
+            return Ok((all, pos));
+        }
+    }
+}
+
 /// Rereads one volume already in the index (its journal was reset or wrapped). The old
 /// entries are dropped and their memory freed.
 pub fn reread_volume(index: &RwLock<Index>, vol: usize) -> Result<LoadStats, LoadError> {
@@ -658,15 +693,25 @@ pub fn reread_volume(index: &RwLock<Index>, vol: usize) -> Result<LoadStats, Loa
     let replay_from = recs.replay_from;
     let capture = recs.capture;
     let handle = recs.handle.take();
+    // Run the pre-scan USN replay + MFT enrichment off-lock so queries stay unblocked.
+    let replayed = match (handle.as_ref(), replay_from) {
+        (Some(h), Some(pos)) => collect_journal_catch_up(h, pos).ok(),
+        _ => None,
+    };
     let mut ix = index.write().unwrap();
     let l = ix.reload_volume(vol);
     let mut stats = recs.load_into(l);
     let t = Instant::now();
-    ix.set_journal(vol, replay_from);
-    if let Some(h) = handle
-        && catch_up(&mut ix, vol, &h).is_err()
-    {
-        ix.set_journal(vol, capture);
+    match replayed {
+        Some((changes, pos)) => {
+            if !changes.is_empty() {
+                ix.apply(vol, &changes);
+            }
+            ix.set_journal(vol, Some(pos));
+        }
+        None => {
+            ix.set_journal(vol, capture);
+        }
     }
     ix.compact();
     stats.entries = ix.volumes[vol].entries;
@@ -732,7 +777,14 @@ pub fn start(path: Option<&Path>, drives: &[String]) -> (Index, Option<String>, 
             Err(e) => Err(e.to_string()),
         },
     };
-    let ntfs: Vec<String> = drives.iter().filter(|d| filesystem(d).is_ok_and(|f| f.eq_ignore_ascii_case("NTFS"))).cloned().collect();
+    // Only expect NTFS drives that are actually indexable (openable with an active USN journal),
+    // capped at MAX_VOLUMES, so a skipped NTFS drive doesn't invalidate the snapshot every boot.
+    let ntfs: Vec<String> = drives
+        .iter()
+        .filter(|d| open_ntfs(d).is_ok())
+        .take(crate::index::MAX_VOLUMES)
+        .cloned()
+        .collect();
     let snap = snap.and_then(|ix| {
         if !ix.has_metadata() {
             return Err("snapshot has no sizes or dates (pre-M4)".to_owned());

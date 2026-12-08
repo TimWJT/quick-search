@@ -92,6 +92,7 @@ fn owned_by_system_or_admins(f: &File) -> bool {
 pub struct Conn {
     f: File,
     buf: Vec<u8>,
+    desynced: bool,
 }
 
 impl Conn {
@@ -100,16 +101,19 @@ impl Conn {
         use std::os::windows::fs::OpenOptionsExt;
         // SECURITY_IDENTIFICATION: whoever owns the pipe may learn who we are, but can't act as us.
         const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+        // FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL | SYNCHRONIZE.
+        // Explicitly avoids GENERIC_WRITE (which requests FILE_CREATE_PIPE_INSTANCE).
+        const CLIENT_ACCESS: u32 = 0x0012_0003;
         const ERROR_FILE_NOT_FOUND: i32 = 2;
         const ERROR_PIPE_BUSY: i32 = 231;
         let until = Instant::now() + Duration::from_secs(2);
         loop {
-            match std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(PIPE_NAME) {
+            match std::fs::OpenOptions::new().access_mode(CLIENT_ACCESS).security_qos_flags(SECURITY_IDENTIFICATION).open(PIPE_NAME) {
                 Ok(f) => {
                     if !owned_by_system_or_admins(&f) {
                         return Err(ClientError::Untrusted);
                     }
-                    return Ok(Conn { f, buf: Vec::new() });
+                    return Ok(Conn { f, buf: Vec::new(), desynced: false });
                 }
                 Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
                     return Err(ClientError::NotRunning);
@@ -123,6 +127,9 @@ impl Conn {
     }
 
     fn send(&mut self, r: &Request) -> Result<(), ClientError> {
+        if self.desynced {
+            return Err(ClientError::Protocol("connection was left mid-response; reconnect".into()));
+        }
         write_frame(&mut self.f, &r.encode()).map_err(ClientError::Io)
     }
 
@@ -169,7 +176,9 @@ impl Conn {
                 Response::Rows(rows) => {
                     for r in &rows {
                         if row(r).is_err() {
-                            // Output closed (e.g. `| select -first 5`): stop reading.
+                            // Output closed (e.g. `| select -first 5`): stop reading and mark
+                            // this connection desynced so it isn't reused mid-response.
+                            self.desynced = true;
                             return Ok(header);
                         }
                     }

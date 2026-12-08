@@ -93,18 +93,27 @@ impl Frecency {
         out
     }
 
-    /// Writes to a temp file next to `path`, then renames it over `path`.
+    /// Writes to a unique temp file next to `path`, then renames it over `path`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("tmp");
-        {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frecency");
+        let tmp = path.with_file_name(format!("{stem}.{}.{n}.tmp", std::process::id()));
+        let res = (|| -> io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&self.to_bytes())?;
             f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, path)
+        res
     }
 
     /// Records that `path` was opened at `now`, then trims the table to [`MAX_ENTRIES`].
@@ -127,8 +136,8 @@ impl Frecency {
     /// plain word must be in the name (or in the path, for a word with `\` or `/`). Filters,
     /// wildcards and `!` words are left to the service, which confirms each candidate. No
     /// candidates without a plain word, or for regex queries.
-    pub fn candidates(&self, text: &str, regex: bool, match_case: bool, now: u64, max: usize) -> Vec<Vec<u8>> {
-        if regex {
+    pub fn candidates(&self, text: &str, regex: bool, match_case: bool, match_path: bool, now: u64, max: usize) -> Vec<Vec<u8>> {
+        if regex || max == 0 {
             return Vec::new();
         }
         let words = plain_words(text);
@@ -142,7 +151,7 @@ impl Frecency {
                 let path = String::from_utf8_lossy(&e.path);
                 let name = path.rsplit('\\').next().unwrap_or(&path);
                 words.iter().all(|w| {
-                    let hay = if w.contains('\\') { &*path } else { name };
+                    let hay = if match_path || w.contains('\\') { &*path } else { name };
                     if match_case { hay.contains(w.as_str()) } else { hay.to_lowercase().contains(&w.to_lowercase()) }
                 })
             })
@@ -220,15 +229,16 @@ mod tests {
         }
         f.record(b"C:\\new\\report.docx", now - 60); // 1 × 4 = 4
         f.record(b"C:\\new\\other.txt", now);
-        assert_eq!(f.candidates("report", false, false, now, 3), [b"C:\\new\\report.docx".to_vec(), b"C:\\old\\report.pdf".to_vec()]);
-        assert_eq!(f.candidates("REPORT ext:pdf", false, false, now, 1), [b"C:\\new\\report.docx".to_vec()]);
-        assert!(f.candidates("REPORT", false, true, now, 3).is_empty());
-        assert_eq!(f.candidates("old\\ rep", false, false, now, 3), [b"C:\\old\\report.pdf".to_vec()]);
-        assert_eq!(f.candidates("\"report.p\" !x *.pdf", false, false, now, 3).len(), 1);
-        // Words only in the folder don't count unless they're path words.
-        assert!(f.candidates("new", false, false, now, 3).is_empty());
-        assert!(f.candidates("ext:pdf", false, false, now, 3).is_empty());
-        assert!(f.candidates("report", true, false, now, 3).is_empty());
+        assert_eq!(f.candidates("report", false, false, false, now, 3), [b"C:\\new\\report.docx".to_vec(), b"C:\\old\\report.pdf".to_vec()]);
+        assert_eq!(f.candidates("REPORT ext:pdf", false, false, false, now, 1), [b"C:\\new\\report.docx".to_vec()]);
+        assert!(f.candidates("REPORT", false, true, false, now, 3).is_empty());
+        assert_eq!(f.candidates("old\\ rep", false, false, false, now, 3), [b"C:\\old\\report.pdf".to_vec()]);
+        assert_eq!(f.candidates("\"report.p\" !x *.pdf", false, false, false, now, 3).len(), 1);
+        // Words only in the folder don't count unless they're path words or match_path is on.
+        assert!(f.candidates("new", false, false, false, now, 3).is_empty());
+        assert_eq!(f.candidates("new", false, false, true, now, 3).len(), 2);
+        assert!(f.candidates("ext:pdf", false, false, false, now, 3).is_empty());
+        assert!(f.candidates("report", true, false, false, now, 3).is_empty());
     }
 
     #[test]

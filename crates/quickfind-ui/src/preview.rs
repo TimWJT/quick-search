@@ -181,8 +181,7 @@ fn build(generation: u64, path: Vec<u8>, px: i32) -> Preview {
             p.type_name = String::from_utf16_lossy(&info.szTypeName[..n]);
         }
         if found && !is_dir && !p.online_only {
-            let s = quickfind_proto::wtf8::to_string_lossy(&path).into_owned();
-            p.text = text_excerpt(&s, p.size.unwrap_or(0));
+            p.text = text_excerpt(&w[..w.len().saturating_sub(1)], p.size.unwrap_or(0));
         }
     }
     p.path = path;
@@ -190,14 +189,18 @@ fn build(generation: u64, path: Vec<u8>, px: i32) -> Preview {
 }
 
 /// The start of a text file, or `None` if it doesn't look like text.
-fn text_excerpt(path: &str, len: u64) -> Option<String> {
-    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+fn text_excerpt(wide_no_nul: &[u16], len: u64) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let os = OsString::from_wide(wide_no_nul);
+    let lossy = os.to_string_lossy();
+    let ext = lossy.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let known = TEXT_EXT.contains(&ext.as_str());
     if !known && len > 1 << 20 {
         return None;
     }
     let mut buf = Vec::with_capacity(TEXT_BYTES.min(len as usize));
-    std::fs::File::open(path).ok()?.take(TEXT_BYTES as u64).read_to_end(&mut buf).ok()?;
+    std::fs::File::open(os).ok()?.take(TEXT_BYTES as u64).read_to_end(&mut buf).ok()?;
     decode_text(&buf, known)
 }
 
@@ -218,8 +221,8 @@ pub fn decode_text(buf: &[u8], known: bool) -> Option<String> {
 /// Edit controls need `\r\n`; tabs become 4 spaces so code lines up.
 fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 16);
-    for line in s.split('\n') {
-        if !out.is_empty() {
+    for (i, line) in s.split('\n').enumerate() {
+        if i > 0 {
             out.push_str("\r\n");
         }
         out.push_str(&line.trim_end_matches('\r').replace('\t', "    ").replace('\0', ""));

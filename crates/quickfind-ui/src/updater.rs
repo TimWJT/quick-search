@@ -77,7 +77,11 @@ pub fn parse_tag(location: &str) -> Option<Version> {
 pub fn latest() -> Result<Option<Version>, String> {
     let path = format!("{REPO_PATH}/releases/latest");
     let resp = http_get(REPO_HOST, &path, false, 20_000, 0)?;
-    Ok(resp.location.as_deref().and_then(parse_tag))
+    match resp.status {
+        301 | 302 | 303 | 307 | 308 => Ok(resp.location.as_deref().and_then(parse_tag)),
+        404 => Ok(None),
+        code => Err(format!("GitHub returned unexpected HTTP {code}.")),
+    }
 }
 
 /// Downloads the installer and its `.sig` file, verifies the ECDSA P-256 signature against
@@ -106,7 +110,7 @@ pub fn download(version: Version) -> Result<PathBuf, String> {
 
     let folder = std::env::temp_dir().join("QuickFind-update");
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn't create temp folder: {e}"))?;
-    let dest = folder.join(&name);
+    let dest = folder.join(format!("QuickFind-{version}-{}-setup.exe", std::process::id()));
     std::fs::write(&dest, &exe_resp.body).map_err(|e| format!("Couldn't save installer: {e}"))?;
     Ok(dest)
 }

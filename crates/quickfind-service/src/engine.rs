@@ -224,10 +224,17 @@ impl Engine {
         // A read lock: queries keep running; the watcher waits.
         let res = self.index.read().unwrap().save_snapshot(path);
         match res {
-            Ok(()) => log(&format!("snapshot saved in {} ms", t.elapsed().as_millis())),
-            Err(e) => log(&format!("snapshot save failed: {e}")),
+            Ok(()) => {
+                log(&format!("snapshot saved in {} ms", t.elapsed().as_millis()));
+                *saved = (applied, Instant::now());
+            }
+            Err(e) => {
+                log(&format!("snapshot save failed: {e}"));
+                // Keep saved.0 unchanged so shutdown() knows the snapshot is still dirty,
+                // while bumping the timestamp so periodic saves back off for SAVE_EVERY.
+                saved.1 = Instant::now();
+            }
         }
-        *saved = (applied, Instant::now());
     }
 
     /// Stops following the journals and saves if anything changed since the last save.
