@@ -1,0 +1,12 @@
+global using System.IO;
+global using MessageBox = System.Windows.MessageBox;
+global using MessageBoxButton = System.Windows.MessageBoxButton;
+global using MessageBoxImage = System.Windows.MessageBoxImage;
+global using MessageBoxResult = System.Windows.MessageBoxResult;
+global using Color = System.Windows.Media.Color;
+global using ColorConverter = System.Windows.Media.ColorConverter;
+global using KeyEventArgs = System.Windows.Input.KeyEventArgs;
+global using Clipboard = System.Windows.Clipboard;
+global using ListView = System.Windows.Controls.ListView;
+global using TextBox = System.Windows.Controls.TextBox;
+global using ListViewItem = System.Windows.Controls.ListViewItem;

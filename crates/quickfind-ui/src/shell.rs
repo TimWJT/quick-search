@@ -1,0 +1,240 @@
+//! What the window does with a result: open it, show it in its folder, copy its path, show its
+//! properties, show Explorer's own right-click menu for it, or drag it into another app.
+//! Everything goes through the shell as the signed-in user; the service is never involved.
+
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree,
+    IShellFolder, SHBindToParent, SHCreateDataObject, SHDoDragDrop, SHOP_FILEPATH, SHObjectProperties, SHOpenFolderAndSelectItems,
+    ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx,
+};
+use windows::core::{Interface, PCWSTR};
+
+use crate::fmt::{wide, wide_wtf8};
+
+/// Opens the file or folder with its default program.
+pub fn open(hwnd: HWND, path: &[u8]) -> bool {
+    let p = wide_wtf8(path);
+    let r = unsafe { ShellExecuteW(Some(hwnd), PCWSTR::null(), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    r.0 as usize > 32
+}
+
+/// Opens Explorer on the item's folder with the item selected.
+pub fn show_in_folder(path: &[u8]) -> bool {
+    let p = wide_wtf8(path);
+    unsafe {
+        let pidl = ILCreateFromPathW(PCWSTR(p.as_ptr()));
+        if pidl.is_null() {
+            return false;
+        }
+        let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+        ILFree(Some(pidl));
+        ok
+    }
+}
+
+/// The Properties dialog Explorer shows for the item.
+pub fn properties(hwnd: HWND, path: &[u8]) {
+    let p = wide_wtf8(path);
+    unsafe {
+        let _ = SHObjectProperties(Some(hwnd), SHOP_FILEPATH, PCWSTR(p.as_ptr()), PCWSTR::null());
+    }
+}
+
+/// Puts `text` on the clipboard.
+pub fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let w = wide(text);
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = (|| {
+            let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2).ok()?;
+            let dst = GlobalLock(mem) as *mut u16;
+            if dst.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).ok()
+        })()
+        .is_some();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Absolute item ids for paths; freed on drop.
+struct Pidls(Vec<*mut ITEMIDLIST>);
+
+impl Pidls {
+    fn new(paths: &[&[u8]]) -> Pidls {
+        let mut v = Vec::with_capacity(paths.len());
+        for p in paths {
+            let w = wide_wtf8(p);
+            let pidl = unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) };
+            if !pidl.is_null() {
+                v.push(pidl);
+            }
+        }
+        Pidls(v)
+    }
+}
+
+impl Drop for Pidls {
+    fn drop(&mut self) {
+        for &p in &self.0 {
+            unsafe { ILFree(Some(p)) };
+        }
+    }
+}
+
+/// Starts a drag of `paths` (as files) into Explorer, a mail, an editor… Blocks until dropped.
+pub fn drag(hwnd: HWND, paths: &[&[u8]]) {
+    let pidls = Pidls::new(paths);
+    if pidls.0.is_empty() {
+        return;
+    }
+    // Absolute ids relative to the desktop (no parent folder): any mix of folders works.
+    let ids: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|&p| p as *const _).collect();
+    unsafe {
+        let Ok(data) = SHCreateDataObject::<_, IDataObject>(None, Some(&ids), None) else {
+            return;
+        };
+        let effects: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        // No drop source given: the shell supplies the standard one.
+        let _ = SHDoDragDrop(Some(hwnd), &data, None, effects);
+    }
+}
+
+/// The context menu open right now, so the window can forward menu messages to it (needed
+/// for submenus like "Open with" and "Send to").
+pub struct ActiveMenu {
+    pub cm2: Option<IContextMenu2>,
+    pub cm3: Option<IContextMenu3>,
+}
+
+thread_local! {
+    pub static ACTIVE: std::cell::RefCell<Option<ActiveMenu>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Our own items, above Explorer's. Explorer's commands start at [`SHELL_FIRST`].
+pub const CMD_OPEN_FOLDER: u32 = 1;
+pub const CMD_COPY_PATH: u32 = 2;
+const SHELL_FIRST: u32 = 100;
+const SHELL_LAST: u32 = 0x7FFF;
+
+/// What the user picked in [`context_menu`] that the window handles itself.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Picked {
+    Nothing,
+    OpenFolder,
+    CopyPath,
+    /// Explorer ran one of its own commands (open, delete, rename…).
+    Shell,
+}
+
+/// Shows Explorer's right-click menu for `paths` (which must share a folder; others are left
+/// out) at `at` (screen coordinates; the cursor if `None`), with our two items on top.
+pub fn context_menu(hwnd: HWND, paths: &[&[u8]], at: Option<POINT>, extended: bool) -> Picked {
+    let Some(first) = paths.first() else {
+        return Picked::Nothing;
+    };
+    let parent = |p: &[u8]| String::from_utf8_lossy(p).rsplit_once('\\').map(|(f, _)| f.to_lowercase());
+    let folder_of_first = parent(first);
+    let same: Vec<&[u8]> = paths.iter().copied().filter(|p| parent(p) == folder_of_first).collect();
+    let pidls = Pidls::new(&same);
+    let Some(&first) = pidls.0.first() else {
+        return Picked::Nothing;
+    };
+    unsafe {
+        // The first item's folder and its child id.
+        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+        let Ok(folder) = SHBindToParent::<IShellFolder>(first, Some(&mut child)) else {
+            return Picked::Nothing;
+        };
+        let mut children: Vec<*const ITEMIDLIST> = vec![child];
+        // The rest share the folder; their child ids point into their own absolute ids.
+        for &p in &pidls.0[1..] {
+            let mut c: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHBindToParent::<IShellFolder>(p, Some(&mut c)).is_ok() {
+                children.push(c);
+            }
+        }
+        let Ok(cm) = folder.GetUIObjectOf::<IContextMenu>(hwnd, &children, None) else {
+            return Picked::Nothing;
+        };
+        let Ok(menu) = CreatePopupMenu() else {
+            return Picked::Nothing;
+        };
+        let flags = CMF_NORMAL | if extended { CMF_EXTENDEDVERBS } else { CMF_NORMAL };
+        let _ = cm.QueryContextMenu(menu, 0, SHELL_FIRST, SHELL_LAST, flags);
+        let folder_label = wide("Open folder location");
+        let copy_label = wide(if children.len() > 1 { "Copy full paths" } else { "Copy full path" });
+        let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, CMD_OPEN_FOLDER as usize, PCWSTR(folder_label.as_ptr()));
+        let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, CMD_COPY_PATH as usize, PCWSTR(copy_label.as_ptr()));
+        let _ = InsertMenuW(menu, 2, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+
+        ACTIVE.with(|a| *a.borrow_mut() = Some(ActiveMenu { cm2: cm.cast().ok(), cm3: cm.cast().ok() }));
+        let pt = at.unwrap_or_else(|| {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            p
+        });
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
+        ACTIVE.with(|a| *a.borrow_mut() = None);
+
+        let picked = match cmd {
+            0 => Picked::Nothing,
+            CMD_OPEN_FOLDER => Picked::OpenFolder,
+            CMD_COPY_PATH => Picked::CopyPath,
+            c if c >= SHELL_FIRST => {
+                let info = CMINVOKECOMMANDINFO {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                    hwnd,
+                    lpVerb: windows::core::PCSTR((c - SHELL_FIRST) as usize as *const u8),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                let _ = cm.InvokeCommand(&info);
+                Picked::Shell
+            }
+            _ => Picked::Nothing,
+        };
+        let _ = DestroyMenu(menu);
+        picked
+    }
+}
+
+/// Forwards a menu message to the open context menu. Returns `Some(result)` if it took it.
+pub fn forward_menu_message(msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    ACTIVE.with(|a| {
+        let a = a.borrow();
+        let m = a.as_ref()?;
+        unsafe {
+            if let Some(cm3) = &m.cm3 {
+                let mut res = LRESULT(0);
+                if cm3.HandleMenuMsg2(msg, WPARAM(wparam), LPARAM(lparam), Some(&mut res)).is_ok() {
+                    return Some(res.0);
+                }
+            }
+            if let Some(cm2) = &m.cm2
+                && cm2.HandleMenuMsg(msg, WPARAM(wparam), LPARAM(lparam)).is_ok()
+            {
+                return Some(0);
+            }
+        }
+        None
+    })
+}

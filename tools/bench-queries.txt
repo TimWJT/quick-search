@@ -1,0 +1,17 @@
+# One query per line, written so es.exe and qf read it the same way.
+# Words are split on spaces and passed as separate arguments. No quoted phrases here.
+notepad.exe
+readme
+*.pdf
+ext:dll
+ext:png;jpg
+kernel !ext:dll
+windows\system32 ext:exe
+folder: node_modules
+file: config
+regex:^[0-9]+\.png$
+a
+system config
+config !json
+win*32*.dll
+zzzzzz_no_such_file_99999

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/quickfind-proto",
+    "crates/quickfind-core",
+    "crates/quickfind-service",
+    "crates/qf",
+    "crates/quickfind-client",
+    "crates/quickfind-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+quickfind-proto = { path = "crates/quickfind-proto" }
+quickfind-core = { path = "crates/quickfind-core" }
+quickfind-client = { path = "crates/quickfind-client" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# panic stays "unwind": the service catches a panic per connection instead of dying.
