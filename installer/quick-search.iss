@@ -61,7 +61,16 @@ Filename: "{app}\quicksearch.exe"; Parameters: "--quit"; Flags: runhidden waitun
 Filename: "{app}\quicksearch-service.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallQuickSearchService"
 
 [UninstallDelete]
+; Clean uninstall: nothing of Quick Search is left behind. Updates run the installer, not
+; this, so they keep the user's data.
 Type: files; Name: "{app}\*.old"
+Type: dirifempty; Name: "{app}"
+; The window's per-user data: recently opened files and pins, window settings, log.
+Type: filesandordirs; Name: "{localappdata}\QuickSearch"
+; Downloaded updates waiting in Temp.
+Type: filesandordirs; Name: "{%TEMP}\QuickSearch-update"
+; The service's saved index and log (quicksearch-service --uninstall removes it too).
+Type: filesandordirs; Name: "{commonappdata}\QuickSearch"
 
 [Code]
 const

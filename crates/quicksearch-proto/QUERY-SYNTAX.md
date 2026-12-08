@@ -41,7 +41,7 @@ The `size:`, `dm:` and `dc:` filters parse from M1 but only match once M4 fills 
 
 With `Sort::Relevance` and at least one plain word, results come in three ranks: **exact name**, **name starts with the word**, **anything else**. Within each rank, names inside noise folders come after the rest; they are never hidden. Noise folders are `$Recycle.Bin`, `node_modules`, `.git`, `.svn`, `.hg`, `__pycache__`, `.cache`, `.gradle`, `.nuget`, `.cargo`, `.rustup`, `.vs`, `WinSxS`, `AppData`, `Temp` and `System Volume Information` anywhere, and `Windows`, `Windows.old`, `$WINDOWS.~BT`, `$WinREAgent`, `ProgramData`, `Recovery` and `$SysReset` directly under a drive root (`NOISE_NAMES` and `NOISE_AT_ROOT` in `quicksearch-core`).
 
-**Pinning is client-side, not part of the protocol.** The window keeps `%LOCALAPPDATA%\QuickSearchrecency.tsv` (files opened from it, with counts and times) and pins up to 3 of them above the first page of a relevance query. A file is pinned only after the service confirms it with one more ordinary query (the original text plus its full path), so a pin still exists and passes every filter. The service never learns what was opened.
+**Pinning is client-side, not part of the protocol.** The window keeps `%LOCALAPPDATA%\QuickSearch\frecency.tsv` (files opened from it, with counts and times) and pins up to 3 of them above the first page of a relevance query. A file is pinned only after the service confirms it with one more ordinary query (the original text plus its full path), so a pin still exists and passes every filter. The service never learns what was opened.
 
 ## Not in v1
 
