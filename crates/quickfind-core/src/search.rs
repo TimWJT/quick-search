@@ -31,6 +31,13 @@ fn not_indexed() -> QueryError {
     QueryError("Sizes and dates aren't indexed yet, so size:, dm:, dc: and sorting by size or date don't work until they are.".into())
 }
 
+fn ctime_disabled() -> QueryError {
+    QueryError(
+        "Date created isn't indexed (turned off in service.ini). Run `quickfind-service --date-created on` in an admin terminal to enable it."
+            .into(),
+    )
+}
+
 /// 100 ns FILETIME ticks per day.
 const TICKS_PER_DAY: u64 = 86_400 * 10_000_000;
 
@@ -280,8 +287,11 @@ impl Index {
         let needs_size = matches!(sort, Sort::SizeAsc | Sort::SizeDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Size);
         let needs_mtime = matches!(sort, Sort::ModifiedAsc | Sort::ModifiedDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Modified);
         let needs_ctime = matches!(sort, Sort::CreatedAsc | Sort::CreatedDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Created);
-        if (needs_size && self.size.is_none()) || (needs_mtime && self.mtime.is_none()) || (needs_ctime && self.ctime.is_none()) {
+        if (needs_size && self.size.is_none()) || (needs_mtime && self.mtime.is_none()) {
             return Err(not_indexed());
+        }
+        if needs_ctime && self.ctime.is_none() {
+            return Err(if self.has_metadata() { ctime_disabled() } else { not_indexed() });
         }
         let meta: Vec<ResolvedMeta> = q.meta.iter().map(|f| resolve_meta(f, time)).map(to_stored_units).collect();
 
@@ -525,8 +535,8 @@ impl Index {
     }
 
     /// `None` if `e` doesn't match; otherwise its rank: 0 exact name, 1 starts with, 2 other.
-    #[inline]
     /// With `skip_words`, plain name words are left out (the fuzzy pass scores those itself).
+    #[inline]
     fn matches(
         &self,
         e: u32,
@@ -642,11 +652,6 @@ impl Index {
     }
 }
 
-/// Merges the sorted `extra` (a few entries) into the sorted run `all[from..]` (maybe millions):
-/// a binary search per extra entry, then one pass of moves from the back. No name comparisons
-/// beyond the searches.
-/// True if `needle` (lowercase ASCII bytes, or any other bytes as-is) appears in `hay` in
-/// order, ASCII case-insensitively. Cheap prefilter for the fuzzy pass.
 /// True if `hay` and `needle` (lowercase ASCII) are within Damerau-Levenshtein distance 1
 /// (one substitution, insertion, deletion, or adjacent transposition), ASCII case-insensitively.
 fn edit_dist_le_1(hay: &[u8], needle: &[u8]) -> bool {
@@ -678,6 +683,8 @@ fn edit_dist_le_1(hay: &[u8], needle: &[u8]) -> bool {
     }
 }
 
+/// True if `needle` (lowercase ASCII bytes, or any other bytes as-is) appears in `hay` in
+/// order, ASCII case-insensitively. Cheap prefilter for the fuzzy pass.
 fn subsequence_ci(hay: &[u8], needle: &[u8]) -> bool {
     let mut it = needle.iter();
     let Some(mut want) = it.next() else { return true };
@@ -692,6 +699,9 @@ fn subsequence_ci(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// Merges the sorted `extra` (a few entries) into the sorted run `all[from..]` (maybe millions):
+/// a binary search per extra entry, then one pass of moves from the back. No name comparisons
+/// beyond the searches.
 fn merge_sorted(all: &mut Vec<u32>, from: usize, extra: &[u32], cmp: impl Fn(&u32, &u32) -> Ordering) {
     let pos: Vec<usize> = extra.iter().map(|x| from + all[from..].partition_point(|y| cmp(y, x) == Ordering::Less)).collect();
     let n = all.len();
@@ -952,8 +962,10 @@ mod tests {
         l.finish();
         assert!(ix.has_metadata() && !ix.has_ctime());
         let q = |t: &str| Query::parse(t, QueryOptions::default()).unwrap();
-        assert!(ix.search(&q("dc:2026"), Sort::Relevance, 0, 10, false).is_err());
-        assert!(ix.search(&q("a"), Sort::CreatedAsc, 0, 10, false).is_err());
+        let err = ix.search(&q("dc:2026"), Sort::Relevance, 0, 10, false).unwrap_err();
+        assert!(err.0.contains("--date-created on"), "{err}");
+        let err = ix.search(&q("a"), Sort::CreatedAsc, 0, 10, false).unwrap_err();
+        assert!(err.0.contains("--date-created on"), "{err}");
         assert_eq!(ix.search(&q("dm:2026"), Sort::ModifiedDesc, 0, 10, false).unwrap().total, 1);
         assert_eq!(ix.row(find(&ix, "a.txt"), Fields::ALL).created, None);
     }

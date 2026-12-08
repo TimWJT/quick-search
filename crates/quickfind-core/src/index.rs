@@ -910,7 +910,7 @@ impl Index {
             }
             let mut dirs: Vec<(Vec<u8>, u32)> =
                 (0..n as u32).into_par_iter().filter(|&e| is_folder(e as usize)).map(|e| (self.path(e), e)).collect();
-            dirs.par_sort_unstable_by(|a, b| cmp_name(&a.0, &b.0));
+            dirs.par_sort_unstable_by(|a, b| cmp_name(&a.0, &b.0).then(a.1.cmp(&b.1)));
             let mut fr = FolderRank { bits, prefix, ranks: vec![0; count as usize] };
             for (k, (_, e)) in dirs.iter().enumerate() {
                 let slot = fr.slot(*e).expect("a folder has a slot");

@@ -562,6 +562,7 @@ pub fn read_drive(drive: &str) -> Result<DriveRecords, LoadError> {
         rec0_fixup: FixupForm::Applied,
         read: Duration::ZERO,
     };
+    let keep_ctime = date_created();
     let (_, rec0_fixup) = vol
         .read_mft(|frn, parent, name, attrs, size, mtime, ctime| {
             r.frns.push(frn);
@@ -569,7 +570,9 @@ pub fn read_drive(drive: &str) -> Result<DriveRecords, LoadError> {
             r.attrs.push(attrs);
             r.sizes.push(size);
             r.mtimes.push(mtime);
-            r.ctimes.push(ctime);
+            if keep_ctime {
+                r.ctimes.push(ctime);
+            }
             r.names.extend_from_slice(name);
             r.ends.push(r.names.len() as u32);
         })
@@ -594,7 +597,7 @@ impl DriveRecords {
                 self.parents[k],
                 &self.names[start..end],
                 self.attrs[k],
-                EntryMeta { size: self.sizes[k], mtime: self.mtimes[k], ctime: self.ctimes[k] },
+                EntryMeta { size: self.sizes[k], mtime: self.mtimes[k], ctime: self.ctimes.get(k).copied().unwrap_or(0) },
             );
             start = end;
         }
@@ -717,8 +720,9 @@ pub enum DriveStart {
 
 /// Starts from the snapshot at `path` when it matches `drives` and every journal can continue
 /// from it; drives that can't are reread. Without a usable snapshot every drive is read.
-/// Returns the index, why the snapshot wasn't used (if it wasn't) and one result per drive.
-pub fn start(path: Option<&Path>, drives: &[String]) -> (Index, Option<String>, Vec<(String, DriveStart)>) {
+/// Returns the index, why the snapshot wasn't used (if it wasn't), whether `ctime` was dropped
+/// from a loaded snapshot, and one result per drive.
+pub fn start(path: Option<&Path>, drives: &[String]) -> (Index, Option<String>, bool, Vec<(String, DriveStart)>) {
     let snap = match path {
         None => Err("not asked for".to_owned()),
         Some(p) if !p.exists() => Err("none saved yet".to_owned()),
@@ -755,8 +759,16 @@ pub fn start(path: Option<&Path>, drives: &[String]) -> (Index, Option<String>, 
                 Err(e) if e.is_skip() => DriveStart::Skipped(e),
                 Err(e) => DriveStart::Failed(e),
             }));
-            return (ix, Some(why), out.collect());
+            return (ix, Some(why), false, out.collect());
         }
+    };
+
+    // Date created was turned off since the snapshot: drop it now, before catch-up/compaction.
+    let dropped_ctime = if !date_created() && ix.has_ctime() {
+        ix.drop_ctime();
+        true
+    } else {
+        false
     };
 
     let mut out = Vec::new();
@@ -797,7 +809,7 @@ pub fn start(path: Option<&Path>, drives: &[String]) -> (Index, Option<String>, 
     if ix.churn() >= IDLE_COMPACT_AT {
         ix.compact();
     }
-    (ix, None, out)
+    (ix, None, dropped_ctime, out)
 }
 
 // ---- Following live changes ----------------------------------------------------------------
@@ -873,7 +885,13 @@ impl Watcher {
                             std::thread::sleep(Duration::from_millis(250));
                             let quiet = (epoch.elapsed().as_millis() as u64).saturating_sub(sh.last_change_ms.load(Ordering::Relaxed));
                             if quiet >= IDLE_COMPACT.as_millis() as u64 && ix.read().unwrap().churn() >= IDLE_COMPACT_AT {
-                                ix.write().unwrap().compact();
+                                let mut g = ix.write().unwrap();
+                                g.compact();
+                                lg(format!(
+                                    "compacted (idle): index {:.1} MB, process {:.1} MB",
+                                    g.memory_bytes() as f64 / 1e6,
+                                    private_bytes() as f64 / 1e6
+                                ));
                             }
                         }
                     })
@@ -983,6 +1001,11 @@ fn watch_volume(index: &RwLock<Index>, vol: usize, label: &str, shared: &Shared,
                 shared.applied.fetch_add(enriched.len() as u64, Ordering::Relaxed);
                 if ix.churn() >= COMPACT_AT {
                     ix.compact();
+                    log(format!(
+                        "compacted: index {:.1} MB, process {:.1} MB",
+                        ix.memory_bytes() as f64 / 1e6,
+                        private_bytes() as f64 / 1e6
+                    ));
                 }
             }
             Err(ERROR_OPERATION_ABORTED) => {} // cancelled by stop(); the loop checks

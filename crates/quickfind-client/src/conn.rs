@@ -39,7 +39,7 @@ impl std::fmt::Display for ClientError {
             Self::Service(e) => write!(f, "{}", e.message),
             Self::Untrusted => write!(
                 f,
-                "another program is pretending to be the Quick Find service, so its answers were ignored.                  Start the real one with `Start-Service QuickFind` in an admin terminal."
+                "another program is pretending to be the Quick Find service, so its answers were ignored. Start the real one with `Start-Service QuickFind` in an admin terminal."
             ),
         }
     }

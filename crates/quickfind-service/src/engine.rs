@@ -127,12 +127,9 @@ impl Engine {
     pub fn load(&self) {
         let t = Instant::now();
         let labels: Vec<String> = self.drives.lock().unwrap().iter().map(|d| d.label.clone()).collect();
-        let (mut ix, why, results) = win::start(self.snapshot.as_deref(), &labels);
-        let mut save_now = why.is_some();
-        // Date created was turned off since the snapshot: drop it now, save the smaller index.
-        if !win::date_created() && ix.has_ctime() {
-            ix.drop_ctime();
-            save_now = true;
+        let (ix, why, dropped_ctime, results) = win::start(self.snapshot.as_deref(), &labels);
+        let mut save_now = why.is_some() || dropped_ctime;
+        if dropped_ctime {
             log("date created is off: dropped it from the index");
         }
         match &why {

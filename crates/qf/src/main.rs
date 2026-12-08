@@ -148,7 +148,7 @@ fn direct(cli: &args::Cli) -> ExitCode {
     let snap = cli.snapshot.as_ref().map(std::path::PathBuf::from);
     let mut lines = Vec::new();
     let t = Instant::now();
-    let (index, why, results) = win::start(snap.as_deref(), &drives);
+    let (index, why, _, results) = win::start(snap.as_deref(), &drives);
     if let Some(p) = &snap {
         lines.push(match &why {
             None => format!("snapshot {} used", p.display()),

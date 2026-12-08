@@ -233,8 +233,9 @@ fn serve(mut f: File, engine: &Engine, deadline: &AtomicU64, epoch: Instant) {
                 Reply::small(vec![Response::Error(ErrorReply { code, message }).encode()])
             }
         };
+        // One deadline for the whole reply so a trickle client can't hold a big-reply slot for hours.
+        arm();
         for body in &reply.frames {
-            arm();
             if write_frame(&mut f, body).is_err() {
                 return;
             }
