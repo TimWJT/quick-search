@@ -39,7 +39,7 @@ if ($LASTEXITCODE -ne 0) { git checkout -- $toml Cargo.lock; throw 'Tests failed
 
 if ($Version -ne $current) {
     git add Cargo.toml Cargo.lock
-    git commit -m "Quick Find $Version"
+    git commit -m "Quick Search $Version"
     if ($LASTEXITCODE -ne 0) { throw 'Commit failed.' }
 }
 git tag "v$Version"
@@ -48,4 +48,4 @@ if ($LASTEXITCODE -ne 0) { throw 'Push failed. The tag exists locally; fix the p
 
 Write-Host ""
 Write-Host "Released v$Version. GitHub is building the installer (about 5-10 minutes):"
-Write-Host "  https://github.com/TimWJT/quick-find/actions"
+Write-Host "  https://github.com/TimWJT/quick-search/actions"

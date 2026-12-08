@@ -68,29 +68,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "qf"
+name = "qs"
 version = "1.0.0"
 dependencies = [
- "quickfind-client",
- "quickfind-core",
- "quickfind-proto",
+ "quicksearch-client",
+ "quicksearch-core",
+ "quicksearch-proto",
 ]
 
 [[package]]
-name = "quickfind-client"
+name = "quicksearch-client"
 version = "1.0.0"
 dependencies = [
- "quickfind-proto",
+ "quicksearch-proto",
  "windows-sys",
 ]
 
 [[package]]
-name = "quickfind-core"
+name = "quicksearch-core"
 version = "1.0.0"
 dependencies = [
  "memchr",
  "nucleo-matcher",
- "quickfind-proto",
+ "quicksearch-proto",
  "rayon",
  "regex-automata",
  "regex-syntax",
@@ -99,24 +99,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "quickfind-proto"
+name = "quicksearch-proto"
 version = "1.0.0"
 
 [[package]]
-name = "quickfind-service"
+name = "quicksearch-service"
 version = "1.0.0"
 dependencies = [
- "quickfind-core",
- "quickfind-proto",
+ "quicksearch-core",
+ "quicksearch-proto",
  "windows-sys",
 ]
 
 [[package]]
-name = "quickfind-ui"
+name = "quicksearch-ui"
 version = "1.0.0"
 dependencies = [
- "quickfind-client",
- "quickfind-proto",
+ "quicksearch-client",
+ "quicksearch-proto",
  "windows",
 ]
 

@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Times qf against Everything's es.exe on the same queries, end to end (process start, query and
+Times qs against Everything's es.exe on the same queries, end to end (process start, query and
 output), and compares their match counts and RAM.
 
 .DESCRIPTION
 Runs each query in bench-queries.txt -Warmup times untimed, then -Runs times timed, for each tool.
 Prints min, p50 and p95 in ms, and saves a CSV to bench-results\.
-A tool that's missing or not built yet (qf exits 3) is shown as n/a and skipped.
+A tool that's missing or not built yet (qs exits 3) is shown as n/a and skipped.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\bench.ps1
@@ -15,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File tools\bench.ps1 -Runs 50 -Max 1000 -EsP
 #>
 param(
     [string]$EsPath,
-    [string]$QfPath = (Join-Path $PSScriptRoot '..\target\release\qf.exe'),
+    [string]$QfPath = (Join-Path $PSScriptRoot '..\target\release\qs.exe'),
     [string]$QueryFile = (Join-Path $PSScriptRoot 'bench-queries.txt'),
     [int]$Runs = 20,
     [int]$Warmup = 2,
@@ -76,15 +76,15 @@ if ($es) {
 } else {
     Write-Warning "es.exe not found. It's Everything's separate command-line tool (voidtools.com > Downloads > ES). Put it next to Everything.exe or pass -EsPath."
 }
-$qf = if (Test-Path $QfPath) { (Resolve-Path $QfPath).Path } else { $null }
-if ($qf) {
-    $probe = Invoke-Timed $qf @('--status')
-    if ($probe.Exit -eq 3) { Write-Warning "qf can't search yet (exit 3); skipping it."; $qf = $null }
+$qs = if (Test-Path $QfPath) { (Resolve-Path $QfPath).Path } else { $null }
+if ($qs) {
+    $probe = Invoke-Timed $qs @('--status')
+    if ($probe.Exit -eq 3) { Write-Warning "qs can't search yet (exit 3); skipping it."; $qs = $null }
 } else {
-    Write-Warning "qf not found at $QfPath. Build it with: cargo build --release"
+    Write-Warning "qs not found at $QfPath. Build it with: cargo build --release"
 }
-# Startup targets (CONSENSUS-v2): `qf --version` (process start only) no slower than `es.exe -version`,
-# and `qf --status` (one pipe round trip) at most 2 ms above `qf --version`.
+# Startup targets (CONSENSUS-v2): `qs --version` (process start only) no slower than `es.exe -version`,
+# and `qs --status` (one pipe round trip) at most 2 ms above `qs --version`.
 function Measure-Start([string]$exe, [string[]]$argv) {
     for ($i = 0; $i -lt [math]::Max($Warmup, 2); $i++) { [void](Invoke-Timed $exe $argv) }
     $t = [double[]](1..([math]::Max($Runs, 5)) | ForEach-Object { (Invoke-Timed $exe $argv).Ms } | Sort-Object)
@@ -92,24 +92,24 @@ function Measure-Start([string]$exe, [string[]]$argv) {
 }
 $starts = [ordered]@{}
 if ($es) { $starts['es.exe -version'] = Measure-Start $es @('-version') }
-if (Test-Path $QfPath) { $starts['qf --version'] = Measure-Start (Resolve-Path $QfPath).Path @('--version') }
-if ($qf) { $starts['qf --status'] = Measure-Start $qf @('--status') }
+if (Test-Path $QfPath) { $starts['qs --version'] = Measure-Start (Resolve-Path $QfPath).Path @('--version') }
+if ($qs) { $starts['qs --status'] = Measure-Start $qs @('--status') }
 if ($starts.Count) {
     'Startup (ms):'
     foreach ($k in $starts.Keys) { '  {0,-18} min {1,7:N2}   p50 {2,7:N2}' -f $k, $starts[$k].Min, $starts[$k].P50 }
-    if ($starts.Contains('es.exe -version') -and $starts.Contains('qf --version')) {
-        $ok = $starts['qf --version'].P50 -le $starts['es.exe -version'].P50
-        '  Target "qf starts no slower than es.exe": {0}' -f $(if ($ok) { 'PASS' } else { 'FAIL' })
+    if ($starts.Contains('es.exe -version') -and $starts.Contains('qs --version')) {
+        $ok = $starts['qs --version'].P50 -le $starts['es.exe -version'].P50
+        '  Target "qs starts no slower than es.exe": {0}' -f $(if ($ok) { 'PASS' } else { 'FAIL' })
     }
-    if ($starts.Contains('qf --status')) {
-        $gap = $starts['qf --status'].P50 - $starts['qf --version'].P50
+    if ($starts.Contains('qs --status')) {
+        $gap = $starts['qs --status'].P50 - $starts['qs --version'].P50
         '  Target "pipe round trip <= 2 ms": {0:N2} ms, {1}' -f $gap, $(if ($gap -le 2) { 'PASS' } else { 'FAIL' })
     }
 }
-if ($qf) {
-    $tools['qf'] =@{ Exe = $qf; List = { param($t, $m) @($t) + @('-n', "$m") }; Count = { param($t) @($t) + @('--count') } }
+if ($qs) {
+    $tools['qs'] =@{ Exe = $qs; List = { param($t, $m) @($t) + @('-n', "$m") }; Count = { param($t) @($t) + @('--count') } }
 }
-if ($tools.Count -eq 0) { throw 'Nothing to benchmark: neither es.exe nor a working qf was found.' }
+if ($tools.Count -eq 0) { throw 'Nothing to benchmark: neither es.exe nor a working qs was found.' }
 
 $queries = Get-Content $QueryFile -Encoding UTF8 | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') }
 $rows = New-Object System.Collections.Generic.List[object]
@@ -148,7 +148,7 @@ if ($tools.Count -gt 1) {
 }
 
 'RAM (MB): working set / private bytes'
-foreach ($pn in @('Everything', 'quickfind-service')) {
+foreach ($pn in @('Everything', 'quicksearch-service')) {
     Get-Process $pn -ErrorAction SilentlyContinue | ForEach-Object {
         '  {0,-18} {1,8:N1} / {2,8:N1}' -f $pn, ($_.WorkingSet64 / 1MB), ($_.PrivateMemorySize64 / 1MB)
     }

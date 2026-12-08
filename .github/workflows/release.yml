@@ -70,7 +70,7 @@ jobs:
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           $sig = Get-AuthenticodeSignature $iscc
           if ($sig.Status -ne 'Valid') { throw "ISCC.exe signature is $($sig.Status)" }
-          & $iscc /DAppVersion=${{ steps.version.outputs.version }} installer\quick-find.iss
+          & $iscc /DAppVersion=${{ steps.version.outputs.version }} installer\quick-search.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -116,11 +116,11 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: 'Quick Find ${{ github.ref_name }}'
+          name: 'Quick Search ${{ github.ref_name }}'
           files: dist/*
           generate_release_notes: true
           body: |
-            ## ⬇️ [Download Quick Find for Windows](https://github.com/TimWJT/quick-find/releases/download/${{ github.ref_name }}/QuickFind-${{ needs.build.outputs.version }}-setup.exe)
+            ## ⬇️ [Download Quick Search for Windows](https://github.com/TimWJT/quick-search/releases/download/${{ github.ref_name }}/QuickSearch-${{ needs.build.outputs.version }}-setup.exe)
 
             **Recommended for most people.** Download, run the installer (admin permission is needed to install the read-only indexing service), and press **Ctrl+Alt+F** to search.
             Already installed? Right-click the tray icon and choose **Check for updates** (or wait for the automatic notification).

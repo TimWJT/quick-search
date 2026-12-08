@@ -1,4 +1,4 @@
-# One query per line, written so es.exe and qf read it the same way.
+# One query per line, written so es.exe and qs read it the same way.
 # Words are split on spaces and passed as separate arguments. No quoted phrases here.
 notepad.exe
 readme

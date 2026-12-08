@@ -6,13 +6,13 @@
 #
 # Then give the private half to the release workflow, and keep the file somewhere safe:
 #
-#   Get-Content $HOME\quick-find-update-signing-key.txt -Raw | gh secret set UPDATE_SIGNING_KEY -R TimWJT/quick-find
+#   Get-Content $HOME\quick-search-update-signing-key.txt -Raw | gh secret set UPDATE_SIGNING_KEY -R TimWJT/quick-search
 #
 # Only run this once. Copies already installed only trust the key they were built with, so a new
 # key means none of them can update until they're reinstalled by hand.
 
 param(
-    [string]$Out = "$HOME\quick-find-update-signing-key.txt",
+    [string]$Out = "$HOME\quick-search-update-signing-key.txt",
     [switch]$Force
 )
 
@@ -33,4 +33,4 @@ $hex = -join (($p.Q.X + $p.Q.Y) | ForEach-Object { $_.ToString('x2') })
 
 Write-Host "Public key written to assets\update-key.pub (commit it)."
 Write-Host "Private key written to $OutPath. Back it up somewhere safe, then run:"
-Write-Host "  Get-Content `"$OutPath`" -Raw | gh secret set UPDATE_SIGNING_KEY -R TimWJT/quick-find"
+Write-Host "  Get-Content `"$OutPath`" -Raw | gh secret set UPDATE_SIGNING_KEY -R TimWJT/quick-search"

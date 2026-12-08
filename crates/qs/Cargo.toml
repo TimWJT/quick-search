@@ -1,0 +1,15 @@
+[package]
+name = "qs"
+description = "Quick Search command line."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quicksearch-proto.workspace = true
+quicksearch-core.workspace = true
+quicksearch-client.workspace = true
+
+[lints]
+workspace = true

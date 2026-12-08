@@ -1,23 +1,23 @@
-# Quick Find
+# Quick Search
 
 Instant NTFS file and folder search for Windows, written in Rust.
 
-Quick Find indexes every file, folder, hard link, size, and timestamp straight from the raw NTFS `$MFT` and follows live changes through the USN journal. A lightweight LocalSystem background service holds the index in memory and answers queries over a secured local named pipe; both the native Win32 search window (`quickfind.exe`) and the CLI (`qf.exe`) run completely unelevated.
+Quick Search indexes every file, folder, hard link, size, and timestamp straight from the raw NTFS `$MFT` and follows live changes through the USN journal. A lightweight LocalSystem background service holds the index in memory and answers queries over a secured local named pipe; both the native Win32 search window (`quicksearch.exe`) and the CLI (`qs.exe`) run completely unelevated.
 
 ## Architecture
 
 | Crate | Binary / Role |
 |---|---|
-| `quickfind-core` | Columnar in-memory index, raw `$MFT` parser, USN journal watcher, atomic xxHash3 snapshot, query engine (exact, wildcard, regex, metadata filters, noise downranking, fuzzy + transposition typo matching) |
-| `quickfind-proto` | Zero-dependency binary wire protocol (v2) with WTF-8 path preservation |
-| `quickfind-client` | Shared pipe client, per-user frecency table (`%LOCALAPPDATA%\QuickFind\frecency.tsv`), client-side pin confirmation |
-| `quickfind-service` | `quickfind-service.exe` — LocalSystem Windows service, secured named pipe (`\\.\pipe\QuickFind`), `--install` / `--uninstall` |
-| `qf` | `qf.exe` — fast unelevated CLI for terminal & script searches |
-| `quickfind-ui` | `quickfind.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Ctrl+Alt+F`), Explorer context menu & drag-out |
+| `quicksearch-core` | Columnar in-memory index, raw `$MFT` parser, USN journal watcher, atomic xxHash3 snapshot, query engine (exact, wildcard, regex, metadata filters, noise downranking, fuzzy + transposition typo matching) |
+| `quicksearch-proto` | Zero-dependency binary wire protocol (v2) with WTF-8 path preservation |
+| `quicksearch-client` | Shared pipe client, per-user frecency table (`%LOCALAPPDATA%\QuickSearch\frecency.tsv`), client-side pin confirmation |
+| `quicksearch-service` | `quicksearch-service.exe` — LocalSystem Windows service, secured named pipe (`\\.\pipe\QuickSearch`), `--install` / `--uninstall` |
+| `qs` | `qs.exe` — fast unelevated CLI for terminal & script searches |
+| `quicksearch-ui` | `quicksearch.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Ctrl+Alt+F`), Explorer context menu & drag-out |
 
 ## Install
 
-Download **`QuickFind-*-setup.exe`** from the [latest GitHub release](https://github.com/TimWJT/quick-find/releases/latest) and run it (admin permission is required to install the read-only `QuickFind` indexing service). It installs to `C:\Program Files\QuickFind\`, optionally adds `qf.exe` to your `PATH`, and launches Quick Find.
+Download **`QuickSearch-*-setup.exe`** from the [latest GitHub release](https://github.com/TimWJT/quick-search/releases/latest) and run it (admin permission is required to install the read-only `QuickSearch` indexing service). It installs to `C:\Program Files\QuickSearch\`, optionally adds `qs.exe` to your `PATH`, and launches Quick Search.
 
 Installed copies automatically check GitHub Releases for updates once a day (or on demand via **Check for updates** in the tray menu) and verify the ECDSA P-256 signature before installing.
 
@@ -32,55 +32,55 @@ cargo build --release
 Install and start the service (run in an **elevated / admin PowerShell**):
 
 ```powershell
-.\target\release\quickfind-service.exe --install
+.\target\release\quicksearch-service.exe --install
 ```
 
-This copies `quickfind-service.exe`, `qf.exe`, and `quickfind.exe` into `C:\Program Files\QuickFind\` and registers the `QuickFind` auto-start Windows service.
+This copies `quicksearch-service.exe`, `qs.exe`, and `quicksearch.exe` into `C:\Program Files\QuickSearch\` and registers the `QuickSearch` auto-start Windows service.
 
 To uninstall (admin PowerShell):
 
 ```powershell
-.\target\release\quickfind-service.exe --uninstall
+.\target\release\quicksearch-service.exe --uninstall
 ```
 
 ## Usage
 
-### Search Window (`quickfind.exe`)
+### Search Window (`quicksearch.exe`)
 
-Launch `C:\Program Files\QuickFind\quickfind.exe` (or `--tray` to start minimized to the tray).
+Launch `C:\Program Files\QuickSearch\quicksearch.exe` (or `--tray` to start minimized to the tray).
 
-- **Global hotkey:** `Ctrl+Alt+F` (Claude's desktop app takes `Ctrl+Alt+Space`; change it with `hotkey=` in `%LOCALAPPDATA%\QuickFind\window.ini`, e.g. `hotkey=Alt+Space`; note that plain `Alt+Space` takes over Windows' own window menu in every app while Quick Find runs)
+- **Global hotkey:** `Ctrl+Alt+F` (Claude's desktop app takes `Ctrl+Alt+Space`; change it with `hotkey=` in `%LOCALAPPDATA%\QuickSearch\window.ini`, e.g. `hotkey=Alt+Space`; note that plain `Alt+Space` takes over Windows' own window menu in every app while Quick Search runs)
 - **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` · **Open terminal here:** `Ctrl+Shift+T` · **Properties:** `Alt+Enter` · **Quick-open #1–#9:** `Ctrl+1`..`Ctrl+9` (or `Alt+1`..`Alt+9`)
 - **Copy:** `Ctrl+C` (full path) · `Ctrl+Shift+C` (folder path) · `Ctrl+Shift+N` (file name) · **Select all:** `Ctrl+A`
 - **Navigation (browser-style):** `Alt+D` / `Ctrl+L` / `Ctrl+F` / `Ctrl+K` / `F4` / `/` (focus search box & select all) · `Tab` / `Shift+Tab` (switch box ↔ results) · `Ctrl+P` / `Alt+P` (toggle preview) · `F1` (shortcuts & filters cheatsheet) · `Esc` (clear search, press again to hide) · `Ctrl+W` (hide to tray)
 - **Right-click:** Explorer's native context menu with *Open folder location*, *Open terminal here*, *Copy full path*, and *Copy folder path* on top; drag-and-drop directly into Explorer or other apps.
 - **Tray menu:** Show, Start with Windows (`HKCU\...\Run`), Edit settings, Shortcuts & filters, Check for updates, Exit.
 
-### Command Line (`qf.exe`)
+### Command Line (`qs.exe`)
 
 Works from any unelevated terminal:
 
 ```powershell
-qf notepad.exe
-qf "annual report" ext:pdf;docx !draft
-qf size:>100mb --sort size-desc -n 10 --json
-qf dm:today --sort dm-desc --stats
-qf dc:<7d ext:rs
-qf -f ntoepad            # fuzzy + transposition typo matching
-qf --status              # service health, memory, and drive status
+qs notepad.exe
+qs "annual report" ext:pdf;docx !draft
+qs size:>100mb --sort size-desc -n 10 --json
+qs dm:today --sort dm-desc --stats
+qs dc:<7d ext:rs
+qs -f ntoepad            # fuzzy + transposition typo matching
+qs --status              # service health, memory, and drive status
 ```
 
-Full query syntax is documented in [crates/quickfind-proto/QUERY-SYNTAX.md](crates/quickfind-proto/QUERY-SYNTAX.md).
+Full query syntax is documented in [crates/quicksearch-proto/QUERY-SYNTAX.md](crates/quicksearch-proto/QUERY-SYNTAX.md).
 
 ## Security & Notes
 
 - **Pipe security:** Local-only (`PIPE_REJECT_REMOTE_CLIENTS`), Medium integrity (`S:(ML;;NW;;;ME)`), DACL `SY`/`BA`/`AU`, `FILE_FLAG_FIRST_PIPE_INSTANCE` anti-squatting on the service side and a pipe-owner check on the client side (refuses a pipe not owned by `SYSTEM` or `Administrators`, so a program squatting the name while the service is stopped can't feed fake results), client `SECURITY_IDENTIFICATION` (no impersonation), read-only protocol with capped query/regex/result limits.
-- **Snapshot security:** Stored in `%ProgramData%\QuickFind\index.qfi` with explicit non-inherited `SYSTEM` + `Administrators` ACL, owner verification, atomic temp+rename writes, xxHash3 checksum, and full bounds validation on load.
-- **Per-user privacy:** Open history (`frecency.tsv`) stays in `%LOCALAPPDATA%\QuickFind\` and is never sent to or stored by the service.
+- **Snapshot security:** Stored in `%ProgramData%\QuickSearch\index.qfi` with explicit non-inherited `SYSTEM` + `Administrators` ACL, owner verification, atomic temp+rename writes, xxHash3 checksum, and full bounds validation on load.
+- **Per-user privacy:** Open history (`frecency.tsv`) stays in `%LOCALAPPDATA%\QuickSearch\` and is never sent to or stored by the service.
 - **Multi-user PCs:** The service indexes all NTFS drives as `SYSTEM`, and every signed-in user can query it. So any account on the PC (including a guest or a second user) can see the **names** of every file on every drive, including files in other users' profiles and admin-only folders. It can't read their contents. Everything works the same way. Fine for a one-person PC; on a shared PC, don't install it, or limit the pipe DACL to one user.
 - **Open files:** Sizes of files currently held open for writing (e.g. active logs or databases) update in the index once the handle closes, matching NTFS USN journal semantics and Everything.
-- **Memory:** about 55 bytes per file (≈128 MB for 2.3 M files). Sizes are exact up to 1 TiB; dates are kept to the second (1970–2106). Turning off date created saves about 9 MB more: run `quickfind-service --date-created off` in an admin terminal (it restarts the service; `dc:` and sorting by date created then stop working). `--date-created on` turns it back on and rereads the drives once.
-- **Non-NTFS drives:** FAT32, exFAT, and drives inaccessible to `SYSTEM` (such as per-user virtual cloud drives) are skipped and listed in `qf --status`.
+- **Memory:** about 55 bytes per file (≈128 MB for 2.3 M files). Sizes are exact up to 1 TiB; dates are kept to the second (1970–2106). Turning off date created saves about 9 MB more: run `quicksearch-service --date-created off` in an admin terminal (it restarts the service; `dc:` and sorting by date created then stop working). `--date-created on` turns it back on and rereads the drives once.
+- **Non-NTFS drives:** FAT32, exFAT, and drives inaccessible to `SYSTEM` (such as per-user virtual cloud drives) are skipped and listed in `qs --status`.
 
 ## License
 

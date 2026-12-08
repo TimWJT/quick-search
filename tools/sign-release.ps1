@@ -2,7 +2,7 @@
 # <installer>.sig next to it: the ECDSA P-256 signature of its SHA-256, as hex. The release
 # workflow runs this; the key comes from the UPDATE_SIGNING_KEY secret.
 #
-#   $env:UPDATE_SIGNING_KEY = Get-Content $HOME\quick-find-update-signing-key.txt
+#   $env:UPDATE_SIGNING_KEY = Get-Content $HOME\quick-search-update-signing-key.txt
 #   pwsh -File tools/sign-release.ps1 dist
 
 param([Parameter(Mandatory)][string]$Dir)

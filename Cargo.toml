@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/quickfind-proto",
-    "crates/quickfind-core",
-    "crates/quickfind-service",
-    "crates/qf",
-    "crates/quickfind-client",
-    "crates/quickfind-ui",
+    "crates/quicksearch-proto",
+    "crates/quicksearch-core",
+    "crates/quicksearch-service",
+    "crates/qs",
+    "crates/quicksearch-client",
+    "crates/quicksearch-ui",
 ]
 
 [workspace.package]
@@ -16,9 +16,9 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
-quickfind-proto = { path = "crates/quickfind-proto" }
-quickfind-core = { path = "crates/quickfind-core" }
-quickfind-client = { path = "crates/quickfind-client" }
+quicksearch-proto = { path = "crates/quicksearch-proto" }
+quicksearch-core = { path = "crates/quicksearch-core" }
+quicksearch-client = { path = "crates/quicksearch-client" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
