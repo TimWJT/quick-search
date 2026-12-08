@@ -7,6 +7,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use quickfind_proto::{QueryOptions, QueryRequest, Row, Sort};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -27,8 +29,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_SMALLICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SetWindowSubclass, Shell_NotifyIconW,
+    DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW, SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SetWindowSubclass,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -37,13 +40,15 @@ use crate::fmt::{self, wide};
 use crate::preview::{Preview, PreviewWorker};
 use crate::settings::{self, Settings};
 use crate::shell::{self, Picked};
+use crate::updater::{self, Version};
 use crate::worker::{self, Batch, Job, Worker};
-use crate::{WM_APP_PREVIEW, WM_APP_RESULTS};
+use crate::{WM_APP_PREVIEW, WM_APP_RESULTS, WM_APP_UPDATE};
 
 const CLASS: PCWSTR = w!("QuickFindWindow");
 const PREVIEW_CLASS: PCWSTR = w!("QuickFindPreview");
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_SHOW: u32 = WM_APP + 4;
+const WM_APP_QUIT: u32 = WM_APP + 5;
 
 const ID_EDIT: usize = 10;
 const ID_LIST: usize = 11;
@@ -51,12 +56,23 @@ const ID_STATUS: usize = 12;
 const ID_PREVIEW_TEXT: usize = 13;
 const TIMER_SEARCH: usize = 1;
 const TIMER_PREVIEW: usize = 2;
+const TIMER_UPDATE_INIT: usize = 3;
+const TIMER_UPDATE_DAILY: usize = 4;
 const HOTKEY_ID: i32 = 1;
 
 const CMD_SHOW: usize = 1001;
 const CMD_AUTOSTART: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
 const CMD_EXIT: usize = 1004;
+const CMD_UPDATE: usize = 1005;
+
+const UPDATE_INIT_DELAY_MS: u32 = 30_000;
+const UPDATE_DAILY_MS: u32 = 24 * 60 * 60 * 1000;
+
+enum UpdateEvent {
+    Checked { manual: bool, result: Result<Option<Version>, String> },
+    Downloaded { result: Result<PathBuf, String> },
+}
 
 /// Wait this long after the last keystroke before searching (a query takes a few ms).
 const TYPE_DELAY_MS: u32 = 15;
@@ -102,6 +118,10 @@ struct App {
     preview_generation: u64,
     shown_preview: Option<Preview>,
     preview_row: Option<usize>,
+
+    update_busy: bool,
+    available_update: Option<Version>,
+    update_event: Arc<Mutex<Option<UpdateEvent>>>,
 }
 
 thread_local! {
@@ -130,7 +150,17 @@ fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> boo
 }
 
 pub fn run() {
+    let quit = std::env::args().any(|a| a == "--quit");
+    if quit {
+        unsafe {
+            if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                let _ = PostMessageW(Some(h), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
     let tray_only = std::env::args().any(|a| a == "--tray");
+    updater::clean_up();
     unsafe {
         // One window per user session: a second start brings the first one forward.
         let _mutex = windows::Win32::System::Threading::CreateMutexW(None, true, w!("Local\\QuickFind.Window"));
@@ -197,6 +227,8 @@ pub fn run() {
             show(hwnd);
         }
         start_search(hwnd); // fills the recent list
+        SetTimer(Some(hwnd), TIMER_UPDATE_INIT, UPDATE_INIT_DELAY_MS, None);
+        SetTimer(Some(hwnd), TIMER_UPDATE_DAILY, UPDATE_DAILY_MS, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -319,6 +351,9 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             preview_generation: 0,
             shown_preview: None,
             preview_row: None,
+            update_busy: false,
+            available_update: None,
+            update_event: Arc::new(Mutex::new(None)),
         };
         APP.with(|c| *c.borrow_mut() = Some(app));
         apply_fonts();
@@ -594,15 +629,23 @@ fn register_hotkey(hwnd: HWND) {
 fn tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let hotkey = with(|a| a.hotkey.clone()).unwrap_or_default();
+        let (hotkey, avail, busy) = with(|a| (a.hotkey.clone(), a.available_update, a.update_busy)).unwrap_or_default();
         let show_label = wide(&if hotkey.is_empty() { "Show Quick Find".to_owned() } else { format!("Show Quick Find\t{hotkey}") });
         let auto = wide("Start with Windows");
         let settings_label = wide("Edit settings…");
+        let update_label = wide(&match (avail, busy) {
+            (_, true) => "Checking for updates…".to_owned(),
+            (Some(v), false) => format!("Install update v{v}…"),
+            (None, false) => format!("Check for updates (v{})", updater::current()),
+        });
         let exit = wide("Exit");
         let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, PCWSTR(show_label.as_ptr()));
         let checked = if settings::autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | checked, CMD_AUTOSTART, PCWSTR(auto.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(settings_label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let update_flags = if busy { MF_STRING | MF_GRAYED } else { MF_STRING };
+        let _ = AppendMenuW(menu, update_flags, CMD_UPDATE, PCWSTR(update_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit.as_ptr()));
         let _ = SetMenuDefaultItem(menu, CMD_SHOW as u32, 0);
@@ -613,6 +656,126 @@ fn tray_menu(hwnd: HWND) {
         let _ = TrackPopupMenuEx(menu, (TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0, pt.x, pt.y, hwnd, None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+    }
+}
+
+fn show_update_balloon(hwnd: HWND, version: Version) {
+    let mut nid = tray_data(hwnd);
+    nid.uFlags |= NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    let title = wide("Quick Find update available");
+    let body = wide(&format!("Version {version} is ready. Click here or right-click the tray icon to install."));
+    let tn = title.len().min(nid.szInfoTitle.len());
+    nid.szInfoTitle[..tn].copy_from_slice(&title[..tn]);
+    let bn = body.len().min(nid.szInfo.len());
+    nid.szInfo[..bn].copy_from_slice(&body[..bn]);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn msg_box(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let t = wide(text);
+    let cap = wide("Quick Find");
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(cap.as_ptr()), flags) }
+}
+
+fn start_update_check(hwnd: HWND, manual: bool) {
+    let Some(slot) = with(|a| {
+        if a.update_busy {
+            return None;
+        }
+        a.update_busy = true;
+        Some(Arc::clone(&a.update_event))
+    })
+    .flatten() else {
+        return;
+    };
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = updater::latest();
+        *slot.lock().unwrap() = Some(UpdateEvent::Checked { manual, result });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn prompt_and_install_update(hwnd: HWND, version: Version) {
+    let msg = format!(
+        "Quick Find v{version} is available (you have v{}).\n\nDownload and install it now? Windows will ask for administrator permission to update the service.",
+        updater::current()
+    );
+    if msg_box(hwnd, &msg, MB_YESNO | MB_ICONINFORMATION) != IDYES {
+        return;
+    }
+    let Some(slot) = with(|a| {
+        if a.update_busy {
+            return None;
+        }
+        a.update_busy = true;
+        Some(Arc::clone(&a.update_event))
+    })
+    .flatten() else {
+        return;
+    };
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = updater::download(version);
+        *slot.lock().unwrap() = Some(UpdateEvent::Downloaded { result });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn take_update_event(hwnd: HWND) {
+    let Some(ev) = with(|a| {
+        a.update_busy = false;
+        a.update_event.lock().unwrap().take()
+    })
+    .flatten() else {
+        return;
+    };
+    match ev {
+        UpdateEvent::Checked { manual, result } => match result {
+            Ok(Some(v)) if v > updater::current() => {
+                let first_notice = with(|a| {
+                    let was = a.available_update;
+                    a.available_update = Some(v);
+                    was != Some(v)
+                })
+                .unwrap_or(false);
+                if manual {
+                    prompt_and_install_update(hwnd, v);
+                } else if first_notice {
+                    show_update_balloon(hwnd, v);
+                }
+            }
+            Ok(_) => {
+                if manual {
+                    msg_box(hwnd, &format!("You're on the latest version (v{}).", updater::current()), MB_OK | MB_ICONINFORMATION);
+                }
+            }
+            Err(e) => {
+                if manual {
+                    msg_box(hwnd, &format!("Couldn't check for updates:\n{e}"), MB_OK | MB_ICONERROR);
+                }
+            }
+        },
+        UpdateEvent::Downloaded { result } => match result {
+            Ok(path) => match updater::run_installer(&path) {
+                Ok(()) => unsafe {
+                    let _ = DestroyWindow(hwnd);
+                },
+                Err(e) => {
+                    msg_box(hwnd, &e, MB_OK | MB_ICONWARNING);
+                }
+            },
+            Err(e) => {
+                msg_box(hwnd, &format!("Update failed:\n{e}"), MB_OK | MB_ICONERROR);
+            }
+        },
     }
 }
 
@@ -1410,6 +1573,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             );
                         }
                     }
+                    CMD_UPDATE => {
+                        if let Some(v) = with(|a| a.available_update).flatten() {
+                            prompt_and_install_update(hwnd, v);
+                        } else {
+                            start_update_check(hwnd, true);
+                        }
+                    }
                     CMD_EXIT => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -1418,10 +1588,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             WM_TIMER => {
-                let _ = KillTimer(Some(hwnd), wp.0);
                 match wp.0 {
-                    TIMER_SEARCH => start_search(hwnd),
-                    TIMER_PREVIEW => request_preview(),
+                    TIMER_SEARCH => {
+                        let _ = KillTimer(Some(hwnd), wp.0);
+                        start_search(hwnd);
+                    }
+                    TIMER_PREVIEW => {
+                        let _ = KillTimer(Some(hwnd), wp.0);
+                        request_preview();
+                    }
+                    TIMER_UPDATE_INIT => {
+                        let _ = KillTimer(Some(hwnd), wp.0);
+                        start_update_check(hwnd, false);
+                    }
+                    TIMER_UPDATE_DAILY => {
+                        start_update_check(hwnd, false);
+                    }
                     _ => {}
                 }
                 return LRESULT(0);
@@ -1475,8 +1657,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 take_preview();
                 return LRESULT(0);
             }
+            WM_APP_UPDATE => {
+                take_update_event(hwnd);
+                return LRESULT(0);
+            }
             WM_APP_SHOW => {
                 show(hwnd);
+                return LRESULT(0);
+            }
+            WM_APP_QUIT => {
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
             WM_APP_TRAY => {
@@ -1489,6 +1679,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                    x if x == NIN_BALLOONUSERCLICK => {
+                        if let Some(v) = with(|a| a.available_update).flatten() {
+                            prompt_and_install_update(hwnd, v);
+                        }
+                    }
                     _ => {}
                 }
                 return LRESULT(0);

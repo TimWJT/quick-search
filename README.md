@@ -15,7 +15,13 @@ Quick Find indexes every file, folder, hard link, size, and timestamp straight f
 | `qf` | `qf.exe` — fast unelevated CLI for terminal & script searches |
 | `quickfind-ui` | `quickfind.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Ctrl+Alt+F`), Explorer context menu & drag-out |
 
-## Build & Install
+## Install
+
+Download **`QuickFind-*-setup.exe`** from the [latest GitHub release](https://github.com/TimWJT/quick-find/releases/latest) and run it (admin permission is required to install the read-only `QuickFind` indexing service). It installs to `C:\Program Files\QuickFind\`, optionally adds `qf.exe` to your `PATH`, and launches Quick Find.
+
+Installed copies automatically check GitHub Releases for updates once a day (or on demand via **Check for updates** in the tray menu) and verify the ECDSA P-256 signature before installing.
+
+## Build from Source
 
 Requires Rust 1.85+ (Windows x64):
 
@@ -47,7 +53,7 @@ Launch `C:\Program Files\QuickFind\quickfind.exe` (or `--tray` to start minimize
 - **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` · **Properties:** `Alt+Enter`
 - **Copy path(s):** `Ctrl+C` · **Select all:** `Ctrl+A` · **Toggle preview:** `Ctrl+P` · **Focus search box:** `Ctrl+L` / `Ctrl+F` / `F4` · **Hide:** `Esc`
 - **Right-click:** Explorer's native context menu with *Open folder location* and *Copy full path* on top; drag-and-drop directly into Explorer or other apps.
-- **Tray menu:** Show, Start with Windows (`HKCU\...\Run`), Edit settings, Exit.
+- **Tray menu:** Show, Start with Windows (`HKCU\...\Run`), Edit settings, Check for updates, Exit.
 
 ### Command Line (`qf.exe`)
 

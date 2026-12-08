@@ -1,0 +1,130 @@
+name: release
+
+# Release with: tools/release.ps1 1.0.0   (bumps the version, tags and pushes)
+# Every push and PR runs clippy and tests; a v* tag also builds the installer, signs it for
+# the in-app updater and publishes the release. A manual run (Actions tab) builds the installer
+# without releasing.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Third-party actions are pinned to a commit, so a moved tag can't change what runs.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --component clippy
+          rustup default stable
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+        timeout-minutes: 10
+
+      - name: Test
+        run: cargo test --workspace
+        timeout-minutes: 10
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $text = Get-Content Cargo.toml -Raw
+          $v = [regex]::Match($text, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $v) { throw "Could not read workspace version from Cargo.toml." }
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME.TrimStart('v') -ne $v) {
+            throw "Tag $env:GITHUB_REF_NAME does not match the Cargo.toml version $v. Use tools/release.ps1."
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build release binaries
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        run: cargo build --release --workspace
+        timeout-minutes: 15
+
+      - name: Build installer
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          # A fixed Inno Setup version, so a new one can't change the installer unnoticed.
+          choco install innosetup --version 6.7.1 -y --no-progress --allow-downgrade
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $sig = Get-AuthenticodeSignature $iscc
+          if ($sig.Status -ne 'Valid') { throw "ISCC.exe signature is $($sig.Status)" }
+          & $iscc /DAppVersion=${{ steps.version.outputs.version }} installer\quick-find.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        with:
+          name: installer
+          path: dist/*-setup.exe
+
+  # Only this job can write to the repo or see the signing key, and it builds nothing.
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: installer
+          path: dist
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: src
+          sparse-checkout: |
+            tools/sign-release.ps1
+            assets/update-key.pub
+          sparse-checkout-cone-mode: false
+
+      # Installed copies only install an update signed with this key.
+      - name: Sign
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          src/tools/sign-release.ps1 dist
+          foreach ($file in Get-ChildItem dist\*.exe) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            Set-Content -Path "$($file.FullName).sha256" -Value "$hash  $($file.Name)" -NoNewline -Encoding ascii
+          }
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85af677262 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: 'Quick Find ${{ github.ref_name }}'
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ## ⬇️ [Download Quick Find for Windows](https://github.com/TimWJT/quick-find/releases/download/${{ github.ref_name }}/QuickFind-${{ needs.build.outputs.version }}-setup.exe)
+
+            **Recommended for most people.** Download, run the installer (admin permission is needed to install the read-only indexing service), and press **Ctrl+Alt+F** to search.
+            Already installed? Right-click the tray icon and choose **Check for updates** (or wait for the automatic notification).
+
+            **First launch:** the installer isn't code-signed, so Windows may say "Windows protected your PC".
+            Click **More info**, then **Run anyway**.
+
+            ### The other files
+
+            `.sha256` and `.sig` files let the app (and anyone who wants to) check the download is genuine.
+            You never need to download them.

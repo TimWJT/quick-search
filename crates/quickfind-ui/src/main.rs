@@ -3,6 +3,7 @@
 //! ```text
 //! quickfind          open the window (or bring the running one forward)
 //! quickfind --tray   start in the tray only (used by "Start with Windows")
+//! quickfind --quit   close the running window cleanly (used by the installer)
 //! ```
 //!
 //! Native Win32: an edit box, a virtual list view and a preview pane. Searches go to the
@@ -20,6 +21,8 @@ mod shell;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod updater;
+#[cfg(windows)]
 mod worker;
 
 #[cfg(not(windows))]
@@ -36,3 +39,5 @@ fn main() {
 pub const WM_APP_RESULTS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 #[cfg(windows)]
 pub const WM_APP_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+#[cfg(windows)]
+pub const WM_APP_UPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 6;

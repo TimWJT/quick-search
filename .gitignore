@@ -7,3 +7,4 @@ TestResults/
 
 target/
 bench-results/
+dist/
