@@ -577,10 +577,10 @@ fn add_tray_icon(hwnd: HWND) {
     }
 }
 
-/// Registers the hotkey from the settings, or `Ctrl+Alt+Space` if that one is taken.
+/// Registers the hotkey from the settings, or `Ctrl+Alt+F` (then `Ctrl+Alt+Space`) if that one is taken.
 fn register_hotkey(hwnd: HWND) {
     let wanted = with(|a| a.settings.hotkey.clone()).unwrap_or_default();
-    for key in [wanted.as_str(), "Ctrl+Alt+Space"] {
+    for key in [wanted.as_str(), "Ctrl+Alt+F", "Ctrl+Alt+Space"] {
         let Some((mods, vk)) = settings::parse_hotkey(key) else {
             continue;
         };
@@ -706,6 +706,13 @@ fn apply_batch(b: Batch) {
     let flags = if append { LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL } else { 0 };
     send(list, LVM_SETITEMCOUNT, n, flags as isize);
     if !append {
+        // New results: drop the old selection, or Enter would open whatever now sits in that row.
+        let clear = LVITEMW {
+            stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+            state: LIST_VIEW_ITEM_STATE_FLAGS(0),
+            ..Default::default()
+        };
+        send(list, LVM_SETITEMSTATE, usize::MAX, &clear as *const _ as isize);
         unsafe {
             let _ = InvalidateRect(Some(list), None, true);
         }

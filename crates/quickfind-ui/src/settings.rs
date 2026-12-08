@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Like `Ctrl+Alt+Space` (the default; plain `Alt+Space` is Windows' own window menu) or `Ctrl+Shift+F`. See [`parse_hotkey`].
+    /// Like `Ctrl+Alt+F` (the default; `Alt+Space` is Windows' window menu and Claude takes `Ctrl+Alt+Space`) or `Ctrl+Shift+F`. See [`parse_hotkey`].
     pub hotkey: String,
     pub preview: bool,
     /// Last window position and size in pixels (`None` until the window was first moved).
@@ -14,7 +14,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { hotkey: "Ctrl+Alt+Space".into(), preview: true, rect: None }
+        Settings { hotkey: "Ctrl+Alt+F".into(), preview: true, rect: None }
     }
 }
 

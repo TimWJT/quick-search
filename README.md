@@ -13,7 +13,7 @@ Quick Find indexes every file, folder, hard link, size, and timestamp straight f
 | `quickfind-client` | Shared pipe client, per-user frecency table (`%LOCALAPPDATA%\QuickFind\frecency.tsv`), client-side pin confirmation |
 | `quickfind-service` | `quickfind-service.exe` — LocalSystem Windows service, secured named pipe (`\\.\pipe\QuickFind`), `--install` / `--uninstall` |
 | `qf` | `qf.exe` — fast unelevated CLI for terminal & script searches |
-| `quickfind-ui` | `quickfind.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Ctrl+Alt+Space`), Explorer context menu & drag-out |
+| `quickfind-ui` | `quickfind.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Ctrl+Alt+F`), Explorer context menu & drag-out |
 
 ## Build & Install
 
@@ -43,7 +43,7 @@ To uninstall (admin PowerShell):
 
 Launch `C:\Program Files\QuickFind\quickfind.exe` (or `--tray` to start minimized to the tray).
 
-- **Global hotkey:** `Ctrl+Alt+Space` (change it with `hotkey=` in `%LOCALAPPDATA%\QuickFind\window.ini`, e.g. `hotkey=Alt+Space`; note that plain `Alt+Space` takes over Windows' own window menu in every app while Quick Find runs)
+- **Global hotkey:** `Ctrl+Alt+F` (Claude's desktop app takes `Ctrl+Alt+Space`; change it with `hotkey=` in `%LOCALAPPDATA%\QuickFind\window.ini`, e.g. `hotkey=Alt+Space`; note that plain `Alt+Space` takes over Windows' own window menu in every app while Quick Find runs)
 - **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` · **Properties:** `Alt+Enter`
 - **Copy path(s):** `Ctrl+C` · **Select all:** `Ctrl+A` · **Toggle preview:** `Ctrl+P` · **Focus search box:** `Ctrl+L` / `Ctrl+F` / `F4` · **Hide:** `Esc`
 - **Right-click:** Explorer's native context menu with *Open folder location* and *Copy full path* on top; drag-and-drop directly into Explorer or other apps.
