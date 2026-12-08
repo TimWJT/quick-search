@@ -29,8 +29,11 @@ jobs:
       - name: Install Rust stable
         shell: pwsh
         run: |
-          rustup toolchain install stable --component clippy
+          rustup toolchain install stable --component clippy --component rustfmt
           rustup default stable
+
+      - name: Formatting
+        run: cargo fmt --all --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -110,7 +113,7 @@ jobs:
             Set-Content -Path "$($file.FullName).sha256" -Value "$hash  $($file.Name)" -NoNewline -Encoding ascii
           }
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85af677262 # v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           name: 'Quick Find ${{ github.ref_name }}'

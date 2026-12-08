@@ -72,10 +72,16 @@ impl Server {
     /// Creates the first pipe instance (failing if the name is taken) and starts listening.
     /// `name` is [`PIPE_NAME`] except in tests.
     pub fn start(engine: Arc<Engine>, name: &str) -> io::Result<Server> {
-        let first = create_instance(name, true)?;
+        Self::start_with(engine, name, PIPE_SDDL)
+    }
+
+    /// [`Server::start`] with another security descriptor (tests run as a plain user, who
+    /// needs create-instance rights that [`PIPE_SDDL`] only gives SYSTEM and Administrators).
+    fn start_with(engine: Arc<Engine>, name: &str, sddl: &'static str) -> io::Result<Server> {
+        let first = create_instance(name, true, sddl)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (s, n) = (stop.clone(), name.to_owned());
-        let listener = std::thread::Builder::new().name("pipe".into()).spawn(move || listen(&n, first, &engine, &s))?;
+        let listener = std::thread::Builder::new().name("pipe".into()).spawn(move || listen(&n, sddl, first, &engine, &s))?;
         Ok(Server { name: name.to_owned(), stop, listener: Some(listener) })
     }
 
@@ -112,11 +118,10 @@ impl Drop for Pipe {
     }
 }
 
-fn create_instance(name: &str, first: bool) -> io::Result<Pipe> {
+fn create_instance(name: &str, first: bool, sddl: &str) -> io::Result<Pipe> {
     let mut sd = std::ptr::null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(PIPE_SDDL).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut())
-    } == 0
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) }
+        == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -141,7 +146,7 @@ fn create_instance(name: &str, first: bool) -> io::Result<Pipe> {
     Ok(Pipe(h))
 }
 
-fn listen(name: &str, first: Pipe, engine: &Arc<Engine>, stop: &AtomicBool) {
+fn listen(name: &str, sddl: &str, first: Pipe, engine: &Arc<Engine>, stop: &AtomicBool) {
     let epoch = Instant::now();
     let clients: Arc<Mutex<Vec<Client>>> = Arc::default();
     let active = Arc::new(AtomicUsize::new(0));
@@ -168,7 +173,7 @@ fn listen(name: &str, first: Pipe, engine: &Arc<Engine>, stop: &AtomicBool) {
     while !stop.load(Ordering::SeqCst) {
         let pipe = match next.take() {
             Some(p) => p,
-            None => match create_instance(name, false) {
+            None => match create_instance(name, false, sddl) {
                 Ok(p) => p,
                 Err(e) => {
                     log(&format!("can't create a pipe instance: {e}"));
@@ -346,9 +351,12 @@ mod tests {
     #[test]
     fn serves_status_and_queries_over_a_real_pipe() {
         let name = format!(r"\\.\pipe\QuickFind-test-{}", std::process::id());
-        let server = Server::start(engine(), &name).unwrap();
+        // Production's DACL plus full control for the pipe's owner (the user running the test),
+        // who otherwise can't create the second instance.
+        const TEST_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x0012019b;;;AU)S:(ML;;NW;;;ME)";
+        let server = Server::start_with(engine(), &name, TEST_SDDL).unwrap();
         // The name is ours: a second server can't take it.
-        assert!(create_instance(&name, true).is_err());
+        assert!(create_instance(&name, true, TEST_SDDL).is_err());
 
         let mut a = connect(&name);
         let mut b = connect(&name); // two clients at once

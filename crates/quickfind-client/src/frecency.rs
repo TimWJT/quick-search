@@ -229,7 +229,10 @@ mod tests {
         }
         f.record(b"C:\\new\\report.docx", now - 60); // 1 × 4 = 4
         f.record(b"C:\\new\\other.txt", now);
-        assert_eq!(f.candidates("report", false, false, false, now, 3), [b"C:\\new\\report.docx".to_vec(), b"C:\\old\\report.pdf".to_vec()]);
+        assert_eq!(
+            f.candidates("report", false, false, false, now, 3),
+            [b"C:\\new\\report.docx".to_vec(), b"C:\\old\\report.pdf".to_vec()]
+        );
         assert_eq!(f.candidates("REPORT ext:pdf", false, false, false, now, 1), [b"C:\\new\\report.docx".to_vec()]);
         assert!(f.candidates("REPORT", false, true, false, now, 3).is_empty());
         assert_eq!(f.candidates("old\\ rep", false, false, false, now, 3), [b"C:\\old\\report.pdf".to_vec()]);

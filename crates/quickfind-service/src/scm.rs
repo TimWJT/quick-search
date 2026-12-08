@@ -6,16 +6,16 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, GetLastError, NO_ERROR,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_SPECIFIC_ERROR, GetLastError, NO_ERROR,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
     OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
-    StartServiceW,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 
 use crate::log;
@@ -36,6 +36,12 @@ static STATUS: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut()
 static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 fn set_status(state: u32, wait_hint_ms: u32) {
+    set_status_code(state, wait_hint_ms, NO_ERROR);
+}
+
+/// `exit` other than `NO_ERROR` (with `SERVICE_STOPPED`) tells Windows the service failed, so
+/// its failure actions restart it (see `FailureActionsOnNonCrashFailures` in `install_inner`).
+fn set_status_code(state: u32, wait_hint_ms: u32, exit: u32) {
     let h: SERVICE_STATUS_HANDLE = STATUS.load(Ordering::SeqCst);
     if h.is_null() {
         return;
@@ -44,8 +50,8 @@ fn set_status(state: u32, wait_hint_ms: u32) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
-        dwWin32ExitCode: NO_ERROR,
-        dwServiceSpecificExitCode: 0,
+        dwWin32ExitCode: exit,
+        dwServiceSpecificExitCode: u32::from(exit == ERROR_SERVICE_SPECIFIC_ERROR),
         dwCheckPoint: 0,
         dwWaitHint: wait_hint_ms,
     };
@@ -78,7 +84,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         Ok(x) => x,
         Err(e) => {
             log(&e);
-            set_status(SERVICE_STOPPED, 0);
+            // A failure, not a clean stop: Windows restarts the service (e.g. if another
+            // program held the pipe name for a moment).
+            set_status_code(SERVICE_STOPPED, 0, ERROR_SERVICE_SPECIFIC_ERROR);
             return;
         }
     };
@@ -333,6 +341,9 @@ fn install_inner() -> Result<PathBuf, String> {
         lpsaActions: actions.as_mut_ptr(),
     };
     unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, &fa as *const _ as *const _) };
+    // Also restart after a start that failed with an error, not only after a crash.
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+    unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag as *const _ as *const _) };
 
     if unsafe { StartServiceW(svc.0, 0, std::ptr::null()) } == 0 {
         return Err(os_err("installed, but can't start the service"));

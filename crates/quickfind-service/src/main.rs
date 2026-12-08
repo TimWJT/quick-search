@@ -124,9 +124,11 @@ fn set_date_created(v: Option<&str>) -> i32 {
             return 3;
         }
     };
-    let text = format!("# Quick Find service settings. Change with: quickfind-service --date-created on|off
+    let text = format!(
+        "# Quick Find service settings. Change with: quickfind-service --date-created on|off
 date_created = {on}
-");
+"
+    );
     if let Err(e) = std::fs::write(&path, text) {
         eprintln!("quickfind-service: can't write {}: {e}", path.display());
         return 3;

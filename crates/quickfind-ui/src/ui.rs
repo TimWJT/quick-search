@@ -1436,7 +1436,8 @@ unsafe fn draw_bitmap(hdc: HDC, bmp: HBITMAP, area: RECT) {
         let mem = CreateCompatibleDC(Some(hdc));
         let old = SelectObject(mem, bmp.into());
         if bm.bmBitsPixel == 32 {
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let blend =
+                BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let _ = AlphaBlend(hdc, x, y, w, h, mem, 0, 0, bm.bmWidth, bm.bmHeight, blend);
         } else {
             let prev_mode = SetStretchBltMode(hdc, HALFTONE);

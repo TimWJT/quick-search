@@ -779,12 +779,7 @@ pub fn start(path: Option<&Path>, drives: &[String]) -> (Index, Option<String>, 
     };
     // Only expect NTFS drives that are actually indexable (openable with an active USN journal),
     // capped at MAX_VOLUMES, so a skipped NTFS drive doesn't invalidate the snapshot every boot.
-    let ntfs: Vec<String> = drives
-        .iter()
-        .filter(|d| open_ntfs(d).is_ok())
-        .take(crate::index::MAX_VOLUMES)
-        .cloned()
-        .collect();
+    let ntfs: Vec<String> = drives.iter().filter(|d| open_ntfs(d).is_ok()).take(crate::index::MAX_VOLUMES).cloned().collect();
     let snap = snap.and_then(|ix| {
         if !ix.has_metadata() {
             return Err("snapshot has no sizes or dates (pre-M4)".to_owned());
@@ -1304,8 +1299,11 @@ mod tests {
         assert!(!p("# comment
   Date_Created=off  # why
 "));
-        assert!(p("date_created = maybe
-"), "unknown values keep it on");
+        assert!(
+            p("date_created = maybe
+"),
+            "unknown values keep it on"
+        );
     }
 
     use super::*;

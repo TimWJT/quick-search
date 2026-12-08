@@ -137,9 +137,7 @@ pub fn clean_up() {
 pub fn run_installer(path: &Path) -> Result<(), String> {
     let file = wide(&path.display().to_string());
     let params = wide("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-");
-    let res = unsafe {
-        ShellExecuteW(None, w!("runas"), PCWSTR(file.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
-    };
+    let res = unsafe { ShellExecuteW(None, w!("runas"), PCWSTR(file.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL) };
     if res.0 as isize <= 32 {
         return Err("Couldn't start the installer (or UAC was cancelled).".into());
     }
@@ -169,13 +167,7 @@ impl Drop for WinHttpHandle {
 fn http_get(host: &str, path: &str, follow_redirects: bool, timeout_ms: i32, max_bytes: usize) -> Result<HttpResponse, String> {
     unsafe {
         let ua = wide(&format!("QuickFind/{}", current()));
-        let session = WinHttpOpen(
-            PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
+        let session = WinHttpOpen(PCWSTR(ua.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {
             return Err(format!("WinHttpOpen failed: {}", std::io::Error::last_os_error()));
         }
@@ -206,11 +198,7 @@ fn http_get(host: &str, path: &str, follow_redirects: bool, timeout_ms: i32, max
 
         if !follow_redirects {
             let disable = WINHTTP_DISABLE_REDIRECTS;
-            let _ = WinHttpSetOption(
-                Some(req.0),
-                WINHTTP_OPTION_DISABLE_FEATURE,
-                Some(&disable.to_ne_bytes()),
-            );
+            let _ = WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disable.to_ne_bytes()));
         }
 
         WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(|e| format!("Network request failed: {e}"))?;
@@ -328,8 +316,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     unsafe {
         let mut alg = BCRYPT_ALG_HANDLE::default();
-        if BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, PCWSTR::null(), BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0))
-            .is_err()
+        if BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, PCWSTR::null(), BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0)).is_err()
         {
             return None;
         }
@@ -380,10 +367,7 @@ mod tests {
         assert!(Version::new(1, 0, 1) > Version::new(1, 0, 0));
         assert!(Version::new(1, 1, 0) > Version::new(1, 0, 9));
 
-        assert_eq!(
-            parse_tag("https://github.com/TimWJT/quick-find/releases/tag/v1.0.0"),
-            Some(Version::new(1, 0, 0))
-        );
+        assert_eq!(parse_tag("https://github.com/TimWJT/quick-find/releases/tag/v1.0.0"), Some(Version::new(1, 0, 0)));
         assert_eq!(parse_tag("https://github.com/TimWJT/quick-find/releases"), None);
     }
 

@@ -82,7 +82,8 @@ fn owned_by_system_or_admins(f: &File) -> bool {
         if r != ERROR_SUCCESS {
             return false;
         }
-        let ok = !owner.is_null() && (IsWellKnownSid(owner, WinLocalSystemSid) != 0 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0);
+        let ok =
+            !owner.is_null() && (IsWellKnownSid(owner, WinLocalSystemSid) != 0 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0);
         LocalFree(sd);
         ok
     }

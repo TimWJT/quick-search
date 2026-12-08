@@ -63,27 +63,11 @@ pub fn open_terminal(hwnd: HWND, path: &[u8]) -> bool {
         dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     };
     unsafe {
-        let wt = ShellExecuteW(
-            Some(hwnd),
-            w!("open"),
-            w!("wt.exe"),
-            w!("-d ."),
-            PCWSTR(dir_w.as_ptr()),
-            SW_SHOWNORMAL,
-        );
+        let wt = ShellExecuteW(Some(hwnd), w!("open"), w!("wt.exe"), w!("-d ."), PCWSTR(dir_w.as_ptr()), SW_SHOWNORMAL);
         if wt.0 as isize > 32 {
             return true;
         }
-        ShellExecuteW(
-            Some(hwnd),
-            w!("open"),
-            w!("powershell.exe"),
-            w!("-NoExit"),
-            PCWSTR(dir_w.as_ptr()),
-            SW_SHOWNORMAL,
-        )
-        .0 as isize
-            > 32
+        ShellExecuteW(Some(hwnd), w!("open"), w!("powershell.exe"), w!("-NoExit"), PCWSTR(dir_w.as_ptr()), SW_SHOWNORMAL).0 as isize > 32
     }
 }
 
