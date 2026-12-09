@@ -5,16 +5,38 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Like `Ctrl+Alt+F` (the default; `Alt+Space` is Windows' window menu and Claude takes `Ctrl+Alt+Space`) or `Ctrl+Shift+F`. See [`parse_hotkey`].
+    /// Like `Alt+Space` (the default; pressing it again hides the window) or `Ctrl+Shift+F`. See [`parse_hotkey`].
     pub hotkey: String,
     pub preview: bool,
     /// Last window position and size in pixels (`None` until the window was first moved).
     pub rect: Option<(i32, i32, i32, i32)>,
+    /// "One bar": the search box and the window buttons share one row (no title bar).
+    /// Otherwise Windows' own title bar is shown.
+    pub one_bar: bool,
+    /// Size of everything in the window, in percent (Ctrl+plus / Ctrl+minus).
+    pub zoom: u32,
+    /// Compact (28 px) or comfortable (36 px) rows.
+    pub compact: bool,
+    pub striped: bool,
+    /// Result counts on the type filters.
+    pub type_counts: bool,
 }
+
+pub const ZOOM_MIN: u32 = 70;
+pub const ZOOM_MAX: u32 = 200;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { hotkey: "Ctrl+Alt+F".into(), preview: true, rect: None }
+        Settings {
+            hotkey: "Alt+Space".into(),
+            preview: true,
+            rect: None,
+            one_bar: true,
+            zoom: 100,
+            compact: true,
+            striped: true,
+            type_counts: true,
+        }
     }
 }
 
@@ -35,8 +57,18 @@ impl Settings {
             };
             let v = v.trim();
             match k.trim() {
-                "hotkey" if parse_hotkey(v).is_some() => s.hotkey = v.to_owned(),
+                // Ctrl+Alt+F was the old default, saved before the hotkey could be changed: move it to the new one.
+                "hotkey" if parse_hotkey(v).is_some() && !v.eq_ignore_ascii_case("Ctrl+Alt+F") => s.hotkey = v.to_owned(),
                 "preview" => s.preview = v != "0",
+                "topbar" => s.one_bar = v != "title",
+                "zoom" => {
+                    if let Ok(z) = v.parse::<u32>() {
+                        s.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
+                    }
+                }
+                "rows" => s.compact = v != "comfortable",
+                "striped" => s.striped = v != "0",
+                "counts" => s.type_counts = v != "0",
                 "rect" => {
                     let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if let [x, y, w, h] = n[..]
@@ -56,12 +88,26 @@ impl Settings {
         path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
     }
 
-    pub fn save(&self) -> Option<std::time::SystemTime> {
-        let p = path()?;
-        let mut text = format!("hotkey={}\npreview={}\n", self.hotkey, self.preview as u8);
+    pub fn to_text(&self) -> String {
+        let mut text = format!(
+            "hotkey={}\npreview={}\ntopbar={}\nzoom={}\nrows={}\nstriped={}\ncounts={}\n",
+            self.hotkey,
+            self.preview as u8,
+            if self.one_bar { "one" } else { "title" },
+            self.zoom,
+            if self.compact { "compact" } else { "comfortable" },
+            self.striped as u8,
+            self.type_counts as u8
+        );
         if let Some((x, y, w, h)) = self.rect {
             text.push_str(&format!("rect={x},{y},{w},{h}\n"));
         }
+        text
+    }
+
+    pub fn save(&self) -> Option<std::time::SystemTime> {
+        let p = path()?;
+        let text = self.to_text();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -180,8 +226,21 @@ mod tests {
 
     #[test]
     fn parses_and_ignores_junk() {
-        let s = Settings::parse("hotkey=Ctrl+Alt+F\npreview=0\nrect=10,20,800,600\nnonsense\nhotkey=bogus+\n");
-        assert_eq!(s, Settings { hotkey: "Ctrl+Alt+F".into(), preview: false, rect: Some((10, 20, 800, 600)) });
+        let s = Settings::parse("hotkey=Ctrl+Shift+F\npreview=0\nrect=10,20,800,600\nnonsense\nhotkey=bogus+\ntopbar=title\nzoom=999\n");
+        assert_eq!(
+            s,
+            Settings {
+                hotkey: "Ctrl+Shift+F".into(),
+                preview: false,
+                rect: Some((10, 20, 800, 600)),
+                one_bar: false,
+                zoom: ZOOM_MAX,
+                ..Settings::default()
+            }
+        );
+        assert_eq!(Settings::parse("hotkey=Ctrl+Alt+F").hotkey, "Alt+Space"); // old default moves to the new one
+        let round = Settings { zoom: 120, compact: false, striped: false, ..Settings::default() };
+        assert_eq!(Settings::parse(&round.to_text()), round);
         assert_eq!(Settings::parse("rect=1,2,3,4").rect, None); // too small
         assert_eq!(Settings::parse(""), Settings::default());
     }

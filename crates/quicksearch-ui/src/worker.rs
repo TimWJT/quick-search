@@ -17,8 +17,9 @@ const RECENT: usize = 50;
 
 #[derive(Debug)]
 pub enum Job {
-    /// A new search. `req.offset` is 0.
-    Query { generation: u64, req: QueryRequest },
+    /// A new search. `req.offset` is 0. After its rows are sent, each of `counts` is counted
+    /// (one search text per type filter) unless a newer job comes in first.
+    Query { generation: u64, req: QueryRequest, counts: Vec<String> },
     /// The next page of the current search, from `req.offset`.
     More { generation: u64, req: QueryRequest },
     /// The search box is empty: list recently opened files.
@@ -42,6 +43,8 @@ pub struct Batch {
     pub append: bool,
     pub recent: bool,
     pub error: Option<String>,
+    /// A follow-up batch with only the type filter counts (`None` for any it couldn't count).
+    pub counts: Option<Vec<Option<u64>>>,
 }
 
 #[derive(Debug)]
@@ -72,7 +75,15 @@ fn run(rx: Receiver<Job>, done: &Mutex<VecDeque<Batch>>, wake: &dyn Fn()) {
     let mut conn: Option<Conn> = None;
     let table_path = frecency::default_path();
     let mut table = table_path.as_deref().map(Frecency::load).unwrap_or_default();
-    while let Ok(first) = rx.recv() {
+    let mut pending: Option<Job> = None;
+    loop {
+        let first = match pending.take() {
+            Some(j) => j,
+            None => match rx.recv() {
+                Ok(j) => j,
+                Err(_) => break,
+            },
+        };
         // Keep only the newest search; record every open (including `first`!).
         let mut search_job: Option<Job> = None;
         match first {
@@ -88,14 +99,47 @@ fn run(rx: Receiver<Job>, done: &Mutex<VecDeque<Batch>>, wake: &dyn Fn()) {
         let Some(job) = search_job else {
             continue;
         };
+        let mut count_texts = Vec::new();
         let batch = match job {
             Job::Opened(_) => continue,
             Job::Recent { generation } => recent(&table, generation),
-            Job::Query { generation, req } => search(&mut conn, &table, generation, &req, false),
+            Job::Query { generation, req, counts } => {
+                count_texts = counts;
+                search(&mut conn, &table, generation, &req, false)
+            }
             Job::More { generation, req } => search(&mut conn, &table, generation, &req, true),
         };
+        let generation = batch.generation;
+        let ok = batch.error.is_none();
+        let base = QueryRequest { max: 0, ..Default::default() };
         done.lock().unwrap().push_back(batch);
         wake();
+        if !ok || count_texts.is_empty() {
+            continue;
+        }
+        let mut counts = Vec::with_capacity(count_texts.len());
+        for text in count_texts {
+            // A newer search beats finishing the counts for this one.
+            if let Ok(next) = rx.try_recv() {
+                match next {
+                    Job::Opened(p) => record(&mut table, table_path.as_deref(), &p),
+                    newer => {
+                        pending = Some(newer);
+                        break;
+                    }
+                }
+            }
+            let req = QueryRequest {
+                text,
+                options: quicksearch_proto::QueryOptions { count_only: true, fuzzy: true, ..Default::default() },
+                ..base.clone()
+            };
+            counts.push(conn.as_mut().and_then(|c| c.query(&req, |_| Ok(())).ok()).map(|h| h.total));
+        }
+        if pending.is_none() {
+            done.lock().unwrap().push_back(Batch { generation, counts: Some(counts), ..Default::default() });
+            wake();
+        }
     }
 }
 

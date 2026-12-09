@@ -30,7 +30,6 @@ pub const WIN_BORDER: COLORREF = rgb(0x2b, 0x2e, 0x38); // #2b2e38 outer window 
 pub const ACCENT: COLORREF = rgb(0x5b, 0x9b, 0xf8); // #5b9bf8 solid primary accent
 pub const ACCENT_HOVER: COLORREF = rgb(0x74, 0xab, 0xfa); // #74abfa
 pub const ACCENT_FG: COLORREF = rgb(0x0b, 0x12, 0x20); // #0b1220 high-contrast text on accent/gold
-pub const PIN_BG: COLORREF = rgb(0xea, 0xb3, 0x40); // #eab340 solid gold Pinned badge
 pub const MATCH_BG: COLORREF = rgb(0x24, 0x3b, 0x5e); // #243b5e solid match highlight chip
 pub const MATCH_FG: COLORREF = rgb(0x93, 0xc5, 0xfd); // #93c5fd match highlight text
 pub const BANNER_BG: COLORREF = rgb(0x1d, 0x2d, 0x44); // #1d2d44 inline update banner
@@ -40,6 +39,33 @@ pub const BANNER_DIV: COLORREF = rgb(0x2b, 0x44, 0x68); // #2b4468
 pub const TEXT_PRIMARY: COLORREF = rgb(0xf0, 0xf1, 0xf5); // #f0f1f5
 pub const TEXT_SECONDARY: COLORREF = rgb(0xc8, 0xcb, 0xd6); // #c8cbd6
 pub const TEXT_MUTED: COLORREF = rgb(0x9e, 0xa3, 0xb2); // #9ea3b2
+
+pub const BG_ZEBRA: COLORREF = rgb(0x1b, 0x1d, 0x22); // #1b1d22 every other row
+pub const TEXT_FAINT: COLORREF = rgb(0x6d, 0x72, 0x80); // #6d7280 counts, placeholders
+pub const ACCENT_SOFT: COLORREF = rgb(0x23, 0x32, 0x48); // accent 22% over the canvas: filter chips
+pub const ACCENT_TEXT: COLORREF = rgb(0x9d, 0xc3, 0xfb); // accent 60% toward white: text on ACCENT_SOFT
+pub const CLOSE_HOVER: COLORREF = rgb(0xc4, 0x2b, 0x1c); // Windows' red close button
+
+/// Makes this app's pop-up menus (filter menu, tray menu, Explorer's menu) dark. Uses
+/// uxtheme's unnamed `SetPreferredAppMode` (ordinal 135) and `FlushMenuThemes` (136), which
+/// Windows 10 1903+ has; on anything older this does nothing.
+pub fn use_dark_menus() {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{PCSTR, w};
+    unsafe {
+        let Ok(m) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return;
+        };
+        if let Some(f) = GetProcAddress(m, PCSTR(135 as *const u8)) {
+            let set: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            set(2); // ForceDark
+        }
+        if let Some(f) = GetProcAddress(m, PCSTR(136 as *const u8)) {
+            let flush: extern "system" fn() = std::mem::transmute(f);
+            flush();
+        }
+    }
+}
 
 /// Enables Windows 10/11 dark titlebar and sets exact matte-black Win11 caption/border colors.
 pub unsafe fn apply_dark_titlebar(hwnd: HWND) {

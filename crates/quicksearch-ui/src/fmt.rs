@@ -74,6 +74,49 @@ pub fn to_filetime(t: std::time::SystemTime) -> u64 {
     }
 }
 
+/// How long ago `ft` was, for the Modified column: `Today 14:05`, `Yesterday`, `3 days ago`,
+/// `2 wk ago`, `5 mo ago`, `2 yr ago`. Days are counted by local calendar date.
+#[cfg(windows)]
+pub fn age(ft: u64, now: u64) -> String {
+    let (Some(t), Some(n)) = (local_days(ft), local_days(now)) else {
+        return String::new();
+    };
+    age_from_days(n.0 - t.0, t.1)
+}
+
+/// Picks the wording once the local calendar days between the two times are known.
+pub fn age_from_days(days: i64, time: (u16, u16)) -> String {
+    match days {
+        i64::MIN..=0 => format!("Today {:02}:{:02}", time.0, time.1),
+        1 => "Yesterday".into(),
+        2..=6 => format!("{days} days ago"),
+        7..=59 => format!("{} wk ago", days / 7),
+        60..=364 => format!("{} mo ago", days / 30),
+        _ => format!("{} yr ago", days / 365),
+    }
+}
+
+/// A FILETIME as (local day number, (hour, minute)).
+#[cfg(windows)]
+fn local_days(ft: u64) -> Option<(i64, (u16, u16))> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    if ft == 0 {
+        return None;
+    }
+    let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut lf = FILETIME::default();
+    unsafe {
+        FileTimeToSystemTime(&f, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut lf).ok()?;
+    }
+    let ticks = ((lf.dwHighDateTime as u64) << 32) | lf.dwLowDateTime as u64;
+    Some(((ticks / 864_000_000_000) as i64, (local.wHour, local.wMinute)))
+}
+
 /// UTF-16 with a trailing NUL, for Win32.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -120,6 +163,16 @@ mod tests {
         assert_eq!(group(999), "999");
         assert_eq!(group(1000), "1,000");
         assert_eq!(group(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn ages() {
+        assert_eq!(age_from_days(0, (9, 5)), "Today 09:05");
+        assert_eq!(age_from_days(1, (0, 0)), "Yesterday");
+        assert_eq!(age_from_days(3, (0, 0)), "3 days ago");
+        assert_eq!(age_from_days(20, (0, 0)), "2 wk ago");
+        assert_eq!(age_from_days(100, (0, 0)), "3 mo ago");
+        assert_eq!(age_from_days(800, (0, 0)), "2 yr ago");
     }
 
     #[test]

@@ -13,24 +13,25 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use quicksearch_proto::{QueryOptions, QueryRequest, Row, Sort};
-use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAP, BLENDFUNCTION, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontIndirectW, CreatePen, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FW_BOLD,
-    FW_SEMIBOLD, GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, LineTo,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject,
-    SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    FW_SEMIBOLD, GetDC, GetMonitorInfoW, GetObjectW, GetTextExtentPoint32W, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    LOGFONTW, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, MoveToEx, PAINTSTRUCT, PS_SOLID,
+    ReleaseDC, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F1, VK_F4, VK_F5, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_RETURN, VK_SHIFT, VK_TAB,
-    VK_UP,
+    VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
@@ -70,7 +71,6 @@ const CMD_AUTOSTART: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
 const CMD_EXIT: usize = 1004;
 const CMD_UPDATE: usize = 1005;
-const CMD_HELP: usize = 1006;
 
 const UPDATE_INIT_DELAY_MS: u32 = 30_000;
 const UPDATE_DAILY_MS: u32 = 24 * 60 * 60 * 1000;
@@ -93,50 +93,69 @@ enum UpdateEvent {
     Downloaded { result: Result<PathBuf, String> },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Filter {
     #[default]
     All,
+    Images,
     Files,
     Folders,
+    Documents,
     Code,
-    Images,
+    Video,
 }
 
 impl Filter {
-    const ALL: [Filter; 5] = [Filter::All, Filter::Files, Filter::Folders, Filter::Code, Filter::Images];
+    /// The type row, in order.
+    const ROW: [Filter; 7] = [Filter::All, Filter::Images, Filter::Files, Filter::Folders, Filter::Documents, Filter::Code, Filter::Video];
 
     fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
+            Filter::Images => "Images",
             Filter::Files => "Files",
             Filter::Folders => "Folders",
+            Filter::Documents => "Documents",
             Filter::Code => "Code",
-            Filter::Images => "Images",
+            Filter::Video => "Video",
         }
     }
 
     fn query_clause(self) -> &'static str {
         match self {
             Filter::All => "",
+            Filter::Images => "ext:png;jpg;jpeg;gif;webp;bmp;ico;svg;heic;tif;tiff;avif",
             Filter::Files => "file:",
             Filter::Folders => "folder:",
+            Filter::Documents => "ext:pdf;doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;rtf;txt;md;csv;epub",
             Filter::Code => "ext:rs;ts;tsx;js;jsx;py;c;cpp;h;hpp;cs;go;java;json;toml;yaml;yml;md;html;css;ps1;sh;iss",
-            Filter::Images => "ext:png;jpg;jpeg;gif;webp;bmp;ico;svg",
+            Filter::Video => "ext:mp4;mkv;mov;avi;webm;wmv;m4v;flv",
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The Filter button's "Modified" choices: (label, search text).
+const DATES: [(&str, &str); 4] =
+    [("Today", "dm:today"), ("This week", "dm:thisweek"), ("This month", "dm:thismonth"), ("This year", "dm:thisyear")];
+/// The Filter button's "Size" choices.
+const SIZES: [(&str, &str); 3] = [("Under 100 KB", "size:<100kb"), ("Over 10 MB", "size:>10mb"), ("Over 1 GB", "size:>1gb")];
+const CMD_DATE: usize = 2000;
+const CMD_SIZE: usize = 2100;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Clear,
-    Preview,
-    Help,
-    Filter(usize),
-    Sort,
-    ColName,
-    ColSize,
-    ColModified,
+    Settings,
+    WinMin,
+    WinMax,
+    WinClose,
+    Type(usize),
+    FilterBtn,
+    /// 0: the Modified chip, 1: the Size chip.
+    Chip(usize),
+    ClearAll,
+    /// 0 Name, 1 Folder, 2 Size, 3 Modified.
+    Col(usize),
     BannerInstall,
     BannerLater,
 }
@@ -157,17 +176,20 @@ struct ChromeRects {
     header: RECT,
     search_well: RECT,
     clear_btn: RECT,
-    preview_btn: RECT,
-    help_btn: RECT,
-    filter_track: RECT,
-    filter_btns: [RECT; 5],
-    sort_btn: RECT,
+    settings_btn: RECT,
+    win_min: RECT,
+    win_max: RECT,
+    win_close: RECT,
+    type_track: RECT,
+    /// One per `Filter::ROW`; empty when it doesn't fit.
+    type_btns: [RECT; 7],
+    filter_btn: RECT,
+    chips: [RECT; 2],
+    clear_all: RECT,
+    /// Right of the type row: short messages ("Copied full path").
+    toast: RECT,
     col_header: RECT,
-    col_name: RECT,
-    col_size: RECT,
-    col_modified: RECT,
-    help_drawer: RECT,
-    footer: RECT,
+    cols: [RECT; 4],
 }
 
 #[derive(Default, Clone, Copy)]
@@ -184,7 +206,10 @@ struct App {
     list: HWND,
     preview: HWND,
     preview_text: HWND,
+    /// Monitor DPI scaled by the zoom setting; everything is sized from this.
     dpi: u32,
+    /// The monitor's own DPI.
+    sys_dpi: u32,
     font: HFONT,
     semi_font: HFONT,
     big_font: HFONT,
@@ -192,6 +217,11 @@ struct App {
     small_font: HFONT,
     small_bold_font: HFONT,
     mono_font: HFONT,
+    row_font: HFONT,
+    row_bold_font: HFONT,
+    tag_font: HFONT,
+    icon_font: HFONT,
+    icon_small_font: HFONT,
     brush_canvas: HBRUSH,
     brush_chrome: HBRUSH,
     brush_panel: HBRUSH,
@@ -207,7 +237,11 @@ struct App {
     taskbar_created: u32,
 
     filter: Filter,
-    show_help: bool,
+    /// Index into `DATES` / `SIZES` picked from the Filter button.
+    date_filter: Option<usize>,
+    size_filter: Option<usize>,
+    /// Result count per `Filter::ROW` entry for the current search (empty: not counted).
+    counts: Vec<Option<u64>>,
     banner_dismissed: bool,
     edit_focused: bool,
     toast: Option<String>,
@@ -357,7 +391,9 @@ pub fn run() {
             return;
         };
         theme::apply_dark_titlebar(hwnd);
+        theme::use_dark_menus();
         create_children(hwnd, inst);
+        apply_frame(hwnd);
         register_hotkey(hwnd);
         add_tray_icon(hwnd);
         place_window(hwnd);
@@ -372,6 +408,10 @@ pub fn run() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && global_key(hwnd, msg.wParam.0 as u16) {
+                continue;
+            }
+            if msg.message == WM_MOUSEWHEEL && key_down(VK_CONTROL) {
+                zoom(hwnd, if (hiword(msg.wParam.0) as i16) > 0 { 1 } else { -1 });
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -390,6 +430,11 @@ struct Fonts {
     small: HFONT,
     small_bold: HFONT,
     mono: HFONT,
+    row: HFONT,
+    row_bold: HFONT,
+    tag: HFONT,
+    icon: HFONT,
+    icon_small: HFONT,
 }
 
 unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
@@ -412,7 +457,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             .unwrap_or_default()
         };
         let edit = child(WINDOW_EX_STYLE(0), w!("EDIT"), WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT, hwnd);
-        let cue = wide("Search files, folders, ext:pdf, dm:today…");
+        let cue = wide("Search files and folders");
         send(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
 
         let list = child(
@@ -473,7 +518,8 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
         };
         let settings = Settings::load();
         let settings_mtime = Settings::mtime();
-        let dpi = GetDpiForWindow(hwnd).max(96);
+        let sys_dpi = GetDpiForWindow(hwnd).max(96);
+        let dpi = sys_dpi * settings.zoom / 100;
         let fonts = make_fonts(dpi);
         let app = App {
             hwnd,
@@ -482,6 +528,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             preview,
             preview_text,
             dpi,
+            sys_dpi,
             font: fonts.regular,
             semi_font: fonts.semi,
             big_font: fonts.big,
@@ -489,6 +536,11 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             small_font: fonts.small,
             small_bold_font: fonts.small_bold,
             mono_font: fonts.mono,
+            row_font: fonts.row,
+            row_bold_font: fonts.row_bold,
+            tag_font: fonts.tag,
+            icon_font: fonts.icon,
+            icon_small_font: fonts.icon_small,
             brush_canvas: CreateSolidBrush(theme::BG_CANVAS),
             brush_chrome: CreateSolidBrush(theme::BG_CHROME),
             brush_panel: CreateSolidBrush(theme::BG_PANEL),
@@ -502,7 +554,9 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             hotkey: String::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             filter: Filter::All,
-            show_help: false,
+            date_filter: None,
+            size_filter: None,
+            counts: Vec::new(),
             banner_dismissed: false,
             edit_focused: false,
             toast: None,
@@ -574,7 +628,45 @@ fn make_fonts(dpi: u32) -> Fonts {
         mono.lfFaceName[..face.len()].copy_from_slice(&face);
         let mono_font = CreateFontIndirectW(&mono);
 
-        Fonts { regular, semi: semi_font, big: big_font, bold: bold_font, small: small_font, small_bold: small_bold_font, mono: mono_font }
+        let mut row: LOGFONTW = base;
+        row.lfHeight = -px(dpi, 13);
+        let row_font = CreateFontIndirectW(&row);
+        let mut row_bold: LOGFONTW = row;
+        row_bold.lfWeight = FW_SEMIBOLD.0 as i32;
+        let row_bold_font = CreateFontIndirectW(&row_bold);
+
+        let mut tag: LOGFONTW = base;
+        tag.lfHeight = -px(dpi, 10);
+        tag.lfWeight = FW_SEMIBOLD.0 as i32;
+        let tag_font = CreateFontIndirectW(&tag);
+
+        // Windows' icon font: the window buttons, the gear, the funnel.
+        let icon_face = |size: i32| {
+            let mut f: LOGFONTW = base;
+            f.lfHeight = -px(dpi, size);
+            f.lfWeight = 400;
+            let face = wide("Segoe Fluent Icons");
+            f.lfFaceName = [0; 32];
+            f.lfFaceName[..face.len()].copy_from_slice(&face);
+            CreateFontIndirectW(&f)
+        };
+        let icon = icon_face(14);
+        let icon_small = icon_face(10);
+
+        Fonts {
+            regular,
+            semi: semi_font,
+            big: big_font,
+            bold: bold_font,
+            small: small_font,
+            small_bold: small_bold_font,
+            mono: mono_font,
+            row: row_font,
+            row_bold: row_bold_font,
+            tag: tag_font,
+            icon,
+            icon_small,
+        }
     }
 }
 
@@ -591,9 +683,62 @@ fn px(dpi: u32, v: i32) -> i32 {
     v * dpi as i32 / 96
 }
 
-/// Computes layout for the Matte-Black Hybrid UI and moves child controls.
+/// Width of `s` in `font`, in pixels.
+fn text_w(font: HFONT, s: &str) -> i32 {
+    unsafe {
+        let dc = GetDC(None);
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
+        SelectObject(dc, old);
+        ReleaseDC(None, dc);
+        sz.cx
+    }
+}
+
+/// `1234` → `1,234`, `56789` → `57k`, `1234567` → `1.2M`: short enough for a filter button.
+fn short_count(n: u64) -> String {
+    match n {
+        0..=9_999 => fmt::group(n),
+        10_000..=999_999 => format!("{}k", (n + 500) / 1000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
+/// The x ranges of the Name, Folder, Size and Modified columns in a list `w` pixels wide.
+fn row_columns(w: i32, dpi: u32) -> [(i32, i32); 4] {
+    let pad = px(dpi, 12);
+    let gap = px(dpi, 10);
+    let right = w - pad;
+    let modified = (right - px(dpi, 104), right);
+    let size = (modified.0 - gap - px(dpi, 74), modified.0 - gap);
+    let avail = (size.0 - gap - pad).max(0);
+    let name_w = (w * 34 / 100).max(px(dpi, 150)).min(avail);
+    let name = (pad, pad + name_w);
+    let folder = ((name.1 + gap).min(size.0), (size.0 - gap).max(name.1 + gap).min(size.0));
+    [name, folder, size, modified]
+}
+
+/// Labels drawn on the type buttons: (label, count text).
+fn type_labels(a: &App) -> Vec<(&'static str, String)> {
+    Filter::ROW
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let count = if a.settings.type_counts {
+                a.counts.get(i).copied().flatten().map(short_count).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (f.label(), count)
+        })
+        .collect()
+}
+
+/// Computes where everything goes and moves the child controls.
 fn layout(hwnd: HWND) {
-    let Some((edit, list, preview, show_preview, dpi, has_text, has_banner, show_help)) = with(|a| {
+    let Some((edit, list, preview, show_preview, dpi, has_text, has_banner, one_bar, labels, fonts, chips)) = with(|a| {
         (
             a.edit,
             a.list,
@@ -602,11 +747,15 @@ fn layout(hwnd: HWND) {
             a.dpi,
             a.shown_preview.as_ref().is_some_and(|p| p.text.is_some()),
             a.available_update.is_some() && !a.banner_dismissed,
-            a.show_help,
+            a.settings.one_bar,
+            type_labels(a),
+            (a.small_bold_font, a.tag_font, a.small_font),
+            [a.date_filter.map(|i| format!("Modified: {}", DATES[i].0)), a.size_filter.map(|i| format!("Size: {}", SIZES[i].0))],
         )
     }) else {
         return;
     };
+    let (label_font, count_font, chip_font) = fonts;
     unsafe {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -617,7 +766,6 @@ fn layout(hwnd: HWND) {
         let mut cr = ChromeRects::default();
         let mut y = 0;
 
-        // Optional inline update banner
         if has_banner {
             let bh = px(dpi, 34);
             cr.banner = RECT { left: 0, top: y, right: w, bottom: y + bh };
@@ -635,87 +783,97 @@ fn layout(hwnd: HWND) {
             y += bh;
         }
 
-        // Header: search row + segmented filter pill row
-        let search_h = px(dpi, 38);
-        let row2_h = px(dpi, 32);
-        let gap = px(dpi, 9);
-        let header_h = pad + search_h + gap + row2_h + pad;
-        cr.header = RECT { left: 0, top: y, right: w, bottom: y + header_h };
+        // Row 1: search box (and, with One bar, the window buttons).
+        let header_top = y;
+        let search_h = px(dpi, 40);
+        let r1_top = y + px(dpi, if one_bar { 6 } else { 10 });
+        let mut well_right = w - pad;
+        if one_bar {
+            let bw = px(dpi, 40);
+            let right = w - px(dpi, 4);
+            cr.win_close = RECT { left: right - bw, top: r1_top, right, bottom: r1_top + search_h };
+            cr.win_max = RECT { left: right - 2 * bw, top: r1_top, right: right - bw, bottom: r1_top + search_h };
+            cr.win_min = RECT { left: right - 3 * bw, top: r1_top, right: right - 2 * bw, bottom: r1_top + search_h };
+            well_right = cr.win_min.left - px(dpi, 6);
+        }
+        cr.search_well = RECT { left: pad, top: r1_top, right: well_right.max(pad + px(dpi, 120)), bottom: r1_top + search_h };
+        let sb = px(dpi, 28);
+        let sb_y = r1_top + (search_h - sb) / 2;
+        cr.settings_btn =
+            RECT { left: cr.search_well.right - px(dpi, 6) - sb, top: sb_y, right: cr.search_well.right - px(dpi, 6), bottom: sb_y + sb };
+        cr.clear_btn =
+            RECT { left: cr.settings_btn.left - px(dpi, 4) - sb, top: sb_y, right: cr.settings_btn.left - px(dpi, 4), bottom: sb_y + sb };
 
-        let help_w = px(dpi, 34);
-        let prev_btn_w = px(dpi, 76);
-        let r1_top = y + pad;
-        cr.help_btn = RECT { left: w - pad - help_w, top: r1_top, right: w - pad, bottom: r1_top + search_h };
-        cr.preview_btn = RECT {
-            left: cr.help_btn.left - px(dpi, 8) - prev_btn_w,
-            top: r1_top,
-            right: cr.help_btn.left - px(dpi, 8),
-            bottom: r1_top + search_h,
-        };
-        cr.search_well = RECT { left: pad, top: r1_top, right: cr.preview_btn.left - px(dpi, 8), bottom: r1_top + search_h };
-
-        let clear_sz = px(dpi, 22);
-        let clear_x = cr.search_well.right - px(dpi, 8) - clear_sz;
-        let clear_y = cr.search_well.top + (search_h - clear_sz) / 2;
-        cr.clear_btn = RECT { left: clear_x, top: clear_y, right: clear_x + clear_sz, bottom: clear_y + clear_sz };
-
-        // Position borderless EDIT inside the recessed search well
-        let edit_left = cr.search_well.left + px(dpi, 34);
+        let edit_left = cr.search_well.left + px(dpi, if one_bar { 38 } else { 12 });
         let edit_right = (cr.clear_btn.left - px(dpi, 6)).max(edit_left + 10);
-        let edit_h = px(dpi, 20);
-        let edit_top = cr.search_well.top + (search_h - edit_h) / 2;
+        let edit_h = px(dpi, 22);
+        let edit_top = r1_top + (search_h - edit_h) / 2;
         let _ = MoveWindow(edit, edit_left, edit_top, edit_right - edit_left, edit_h, true);
 
-        // Row 2: Segmented filter pill track + Sort button
-        let r2_top = r1_top + search_h + gap;
+        // Row 2: type filters on the left, the Filter button on the right.
+        let r2_top = cr.search_well.bottom + px(dpi, 8);
+        let row2_h = px(dpi, 32);
+        let fb_w = px(dpi, 9 + 14 + 5)
+            + text_w(chip_font, "Filter")
+            + px(dpi, 9)
+            + if chips.iter().any(Option::is_some) { px(dpi, 21) } else { 0 };
+        cr.filter_btn = RECT { left: w - pad - fb_w, top: r2_top + px(dpi, 1), right: w - pad, bottom: r2_top + row2_h - px(dpi, 1) };
         let track_pad = px(dpi, 3);
-        let pill_h = row2_h - 2 * track_pad;
-        let widths = [px(dpi, 44), px(dpi, 54), px(dpi, 68), px(dpi, 56), px(dpi, 66)];
-        let mut fx = pad + track_pad;
-        for (i, &pw) in widths.iter().enumerate() {
-            cr.filter_btns[i] = RECT { left: fx, top: r2_top + track_pad, right: fx + pw, bottom: r2_top + track_pad + pill_h };
-            fx += pw + px(dpi, 2);
+        let mut x = pad + track_pad;
+        let limit = cr.filter_btn.left - px(dpi, 8);
+        for (i, (label, count)) in labels.iter().enumerate() {
+            let mut bw = px(dpi, 9) + text_w(label_font, label) + px(dpi, 9);
+            if !count.is_empty() {
+                bw += px(dpi, 6) + text_w(count_font, count);
+            }
+            if x + bw + track_pad > limit {
+                break;
+            }
+            cr.type_btns[i] = RECT { left: x, top: r2_top + track_pad, right: x + bw, bottom: r2_top + row2_h - track_pad };
+            x += bw + px(dpi, 1);
         }
-        cr.filter_track = RECT { left: pad, top: r2_top, right: fx - px(dpi, 2) + track_pad, bottom: r2_top + row2_h };
+        cr.type_track = RECT { left: pad, top: r2_top, right: (x - px(dpi, 1) + track_pad).max(pad), bottom: r2_top + row2_h };
+        cr.toast =
+            RECT { left: cr.type_track.right + px(dpi, 12), top: r2_top, right: cr.filter_btn.left - px(dpi, 10), bottom: r2_top + row2_h };
+        let mut header_bottom = r2_top + row2_h + px(dpi, 10);
 
-        let sort_w = px(dpi, 126);
-        cr.sort_btn =
-            RECT { left: (w - pad - sort_w).max(cr.filter_track.right + px(dpi, 8)), top: r2_top, right: w - pad, bottom: r2_top + row2_h };
-
-        y += header_h;
-
-        // Footer + optional inline F1 Shortcuts drawer at bottom
-        let footer_h = px(dpi, 28);
-        cr.footer = RECT { left: 0, top: (h - footer_h).max(y), right: w, bottom: h };
-        let drawer_h = if show_help { px(dpi, 82) } else { 0 };
-        if show_help {
-            cr.help_drawer = RECT { left: 0, top: (cr.footer.top - drawer_h).max(y), right: w, bottom: cr.footer.top };
+        // Row 3 (only with a Modified or Size filter on): its chips.
+        if chips.iter().any(Option::is_some) {
+            let r3_top = r2_top + row2_h + px(dpi, 8);
+            let ch = px(dpi, 24);
+            let mut cx = pad;
+            for (i, c) in chips.iter().enumerate() {
+                if let Some(text) = c {
+                    let cw = px(dpi, 11) + text_w(chip_font, text) + px(dpi, 6 + 16 + 6);
+                    cr.chips[i] = RECT { left: cx, top: r3_top, right: cx + cw, bottom: r3_top + ch };
+                    cx += cw + px(dpi, 6);
+                }
+            }
+            if chips.iter().all(Option::is_some) {
+                let cw = px(dpi, 12) + text_w(chip_font, "Clear all");
+                cr.clear_all = RECT { left: cx, top: r3_top, right: cx + cw, bottom: r3_top + ch };
+            }
+            header_bottom = r3_top + ch + px(dpi, 10);
         }
-        let body_bottom = if show_help { cr.help_drawer.top } else { cr.footer.top };
-        let body_h = (body_bottom - y).max(0);
+        cr.header = RECT { left: 0, top: header_top, right: w, bottom: header_bottom };
+        y = header_bottom;
 
-        let preview_w = if show_preview && w > px(dpi, 720) { (w * 34 / 100).clamp(px(dpi, 260), px(dpi, 420)) } else { 0 };
+        let body_h = (h - y).max(0);
+        let preview_w = if show_preview && w > px(dpi, 720) { (w * 30 / 100).clamp(px(dpi, 260), px(dpi, 400)) } else { 0 };
         let list_w = (w - preview_w).max(0);
 
-        // Custom matte column header strip above ListView
-        let col_h = px(dpi, 26);
-        cr.col_header = RECT { left: 0, top: y, right: list_w, bottom: (y + col_h).min(body_bottom) };
-        let mod_w = px(dpi, 108);
-        let size_w = px(dpi, 76);
-        let right_edge = (list_w - px(dpi, 18)).max(0);
-        cr.col_modified = RECT { left: (right_edge - mod_w).max(0), top: y, right: right_edge, bottom: cr.col_header.bottom };
-        cr.col_size =
-            RECT { left: (cr.col_modified.left - size_w).max(0), top: y, right: cr.col_modified.left, bottom: cr.col_header.bottom };
-        cr.col_name = RECT { left: px(dpi, 14), top: y, right: cr.col_size.left, bottom: cr.col_header.bottom };
-
+        let col_h = px(dpi, 28);
+        cr.col_header = RECT { left: 0, top: y, right: list_w, bottom: (y + col_h).min(h) };
         let list_top = cr.col_header.bottom;
-        let list_h = (body_bottom - list_top).max(0);
-        let _ = MoveWindow(list, 0, list_top, list_w, list_h, true);
+        let _ = MoveWindow(list, 0, list_top, list_w, (h - list_top).max(0), true);
 
-        // Keep single column width synced with list client width (minus scrollbar)
+        // The list's client width (without its scroll bar) lines the header up with the rows.
         let mut lrc = RECT::default();
         let _ = GetClientRect(list, &mut lrc);
         send(list, LVM_SETCOLUMNWIDTH, 0, lrc.right.max(100) as isize);
+        for (i, (l, r)) in row_columns(lrc.right, dpi).into_iter().enumerate() {
+            cr.cols[i] = RECT { left: l, top: y, right: r, bottom: cr.col_header.bottom };
+        }
 
         if preview_w > 0 {
             let _ = MoveWindow(preview, list_w, y, preview_w, body_h, true);
@@ -882,19 +1040,17 @@ fn sync_settings_from_disk(hwnd: HWND) {
         if mtime.is_none() || mtime == a.settings_mtime {
             return None;
         }
-        let fresh = Settings::load();
-        let hotkey_changed = !fresh.hotkey.eq_ignore_ascii_case(&a.settings.hotkey);
-        let preview_changed = fresh.preview != a.settings.preview;
-        a.settings.hotkey = fresh.hotkey;
-        a.settings.preview = fresh.preview;
+        let mut fresh = Settings::load();
+        fresh.rect = a.settings.rect;
+        let old = std::mem::replace(&mut a.settings, fresh);
         a.settings_mtime = mtime;
-        Some((hotkey_changed, preview_changed))
+        Some((old, a.settings.clone()))
     })
     .flatten();
-    let Some((hotkey_changed, preview_changed)) = changed else {
+    let Some((old, new)) = changed else {
         return;
     };
-    if hotkey_changed {
+    if !old.hotkey.eq_ignore_ascii_case(&new.hotkey) {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
         }
@@ -903,10 +1059,100 @@ fn sync_settings_from_disk(hwnd: HWND) {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data(hwnd));
         }
     }
-    if preview_changed {
+    if old.one_bar != new.one_bar {
+        apply_frame(hwnd);
+    }
+    if old.zoom != new.zoom || old.compact != new.compact {
+        rescale(hwnd);
+    } else if old != new {
         layout(hwnd);
+        if let Some(list) = with(|a| a.list) {
+            unsafe {
+                let _ = InvalidateRect(Some(list), None, false);
+            }
+        }
+    }
+    if old.preview != new.preview {
         request_preview();
     }
+    if old.type_counts != new.type_counts {
+        start_search(hwnd);
+    }
+}
+
+/// Re-reads the frame after a switch between One bar and Title bar.
+fn apply_frame(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    layout(hwnd);
+}
+
+/// Sizes everything from the monitor DPI times the zoom: fonts, rows, layout.
+fn rescale(hwnd: HWND) {
+    let old = with(|a| {
+        a.dpi = (a.sys_dpi * a.settings.zoom / 100).max(48);
+        let f = make_fonts(a.dpi);
+        let old = [
+            std::mem::replace(&mut a.font, f.regular),
+            std::mem::replace(&mut a.semi_font, f.semi),
+            std::mem::replace(&mut a.big_font, f.big),
+            std::mem::replace(&mut a.bold_font, f.bold),
+            std::mem::replace(&mut a.small_font, f.small),
+            std::mem::replace(&mut a.small_bold_font, f.small_bold),
+            std::mem::replace(&mut a.mono_font, f.mono),
+            std::mem::replace(&mut a.row_font, f.row),
+            std::mem::replace(&mut a.row_bold_font, f.row_bold),
+            std::mem::replace(&mut a.tag_font, f.tag),
+            std::mem::replace(&mut a.icon_font, f.icon),
+            std::mem::replace(&mut a.icon_small_font, f.icon_small),
+        ];
+        (old, a.list)
+    });
+    let Some((old, list)) = old else { return };
+    apply_fonts();
+    for o in old {
+        unsafe {
+            let _ = DeleteObject(o.into());
+        }
+    }
+    // An owner-drawn list measures its rows once; a fake resize makes it ask again.
+    unsafe {
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(list, &mut rc);
+        let wp = WINDOWPOS {
+            hwnd: list,
+            cx: rc.right - rc.left,
+            cy: rc.bottom - rc.top,
+            flags: SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+            ..Default::default()
+        };
+        send(list, WM_WINDOWPOSCHANGED, 0, &wp as *const _ as isize);
+        let _ = InvalidateRect(Some(list), None, true);
+    }
+    layout(hwnd);
+}
+
+/// Ctrl+plus / Ctrl+minus / Ctrl+0 / Ctrl+wheel: `step` 10 % steps bigger or smaller, or back to 100 % with 0.
+fn zoom(hwnd: HWND, step: i32) {
+    let Some(z) = with(|a| {
+        let z = if step == 0 {
+            100
+        } else {
+            (a.settings.zoom as i32 + step * 10).clamp(settings::ZOOM_MIN as i32, settings::ZOOM_MAX as i32) as u32
+        };
+        if z == a.settings.zoom {
+            return None;
+        }
+        a.settings.zoom = z;
+        a.settings_mtime = a.settings.save();
+        Some(z)
+    })
+    .flatten() else {
+        return;
+    };
+    rescale(hwnd);
+    flash_status(&format!("Size {z}%"));
 }
 
 // ---- Painting main window chrome (header, filters, col header, help drawer, footer) -----
@@ -944,52 +1190,42 @@ unsafe fn draw_search_icon(hdc: HDC, cx: i32, cy: i32, dpi: u32, color: COLORREF
     }
 }
 
+/// A Segoe Fluent Icons glyph centered in `rc`.
+unsafe fn draw_glyph(hdc: HDC, glyph: char, rc: RECT, font: HFONT, color: COLORREF) {
+    unsafe { draw_label(hdc, &glyph.to_string(), rc, font, color, DT_CENTER | DT_VCENTER) }
+}
+
+const GLYPH_MIN: char = '\u{E921}';
+const GLYPH_MAX: char = '\u{E922}';
+const GLYPH_RESTORE: char = '\u{E923}';
+const GLYPH_CLOSE: char = '\u{E8BB}';
+const GLYPH_SETTINGS: char = '\u{E713}';
+const GLYPH_FILTER: char = '\u{E71C}';
+const GLYPH_CLEAR: char = '\u{E894}';
+
 unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
     let snap = with(|a| {
         let has_text = !search_text(a.edit).is_empty();
-        let status = build_status_text(a);
         (
             a.dpi,
             a.chrome,
             a.filter,
             a.sort,
-            a.settings.preview,
-            a.show_help,
             a.edit_focused,
             a.hover_hit,
             a.available_update.filter(|_| !a.banner_dismissed),
-            a.hotkey.clone(),
             has_text,
-            status,
-            a.font,
-            a.semi_font,
-            a.small_font,
-            a.small_bold_font,
-            a.mono_font,
+            status_text(a),
+            a.settings.one_bar,
+            type_labels(a),
+            [a.date_filter.map(|i| format!("Modified: {}", DATES[i].0)), a.size_filter.map(|i| format!("Size: {}", SIZES[i].0))],
+            (a.small_font, a.small_bold_font, a.tag_font, a.icon_font, a.icon_small_font),
         )
     });
-    let Some((
-        dpi,
-        cr,
-        filter,
-        sort,
-        preview_on,
-        show_help,
-        edit_focused,
-        hover,
-        banner_ver,
-        hotkey,
-        has_text,
-        status_text,
-        font,
-        semi_font,
-        small_font,
-        small_bold_font,
-        mono_font,
-    )) = snap
-    else {
+    let Some((dpi, cr, filter, sort, edit_focused, hover, banner_ver, has_text, status, one_bar, labels, chips, fonts)) = snap else {
         return;
     };
+    let (small_font, small_bold_font, tag_font, icon_font, icon_small_font) = fonts;
 
     unsafe {
         let mut client = RECT::default();
@@ -1001,11 +1237,9 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
         let mem = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, cw, ch);
         let old_bmp = SelectObject(mem, bmp.into());
-
-        // Base chrome fill
         theme::fill_rect_color(mem, &client, theme::BG_CHROME);
+        let hov = |h: Hit| hover == Some(h);
 
-        // 1. Inline update banner
         if let Some(v) = banner_ver {
             theme::fill_rect_color(mem, &cr.banner, theme::BANNER_BG);
             let div = RECT { left: 0, top: cr.banner.bottom - 1, right: cw, bottom: cr.banner.bottom };
@@ -1020,177 +1254,176 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
                 theme::TEXT_PRIMARY,
                 DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
             );
-            let inst_bg = if hover == Some(Hit::BannerInstall) { theme::ACCENT_HOVER } else { theme::ACCENT };
+            let inst_bg = if hov(Hit::BannerInstall) { theme::ACCENT_HOVER } else { theme::ACCENT };
             theme::fill_round_rect(mem, &cr.banner_install, px(dpi, 7), inst_bg, None);
             draw_label(mem, "Install update", cr.banner_install, small_bold_font, theme::ACCENT_FG, DT_CENTER | DT_VCENTER);
-            let later_bg = if hover == Some(Hit::BannerLater) { theme::BG_ACTIVE } else { theme::BG_ELEV };
+            let later_bg = if hov(Hit::BannerLater) { theme::BG_ACTIVE } else { theme::BG_ELEV };
             theme::fill_round_rect(mem, &cr.banner_later, px(dpi, 7), later_bg, None);
             draw_label(mem, "Later", cr.banner_later, small_font, theme::TEXT_PRIMARY, DT_CENTER | DT_VCENTER);
         }
 
-        // 2. Search well (recessed #131417)
+        // Search box
         let border = if edit_focused { theme::ACCENT } else { theme::INPUT_BORDER };
         theme::fill_round_rect(mem, &cr.search_well, px(dpi, 9), theme::BG_CANVAS, Some(border));
-        draw_search_icon(mem, cr.search_well.left + px(dpi, 17), (cr.search_well.top + cr.search_well.bottom) / 2 - 1, dpi, theme::ACCENT);
-
-        if has_text {
-            let cbg = if hover == Some(Hit::Clear) { theme::BG_ACTIVE } else { theme::BG_ELEV };
-            theme::fill_round_rect(mem, &cr.clear_btn, px(dpi, 6), cbg, None);
-            draw_label(mem, "✕", cr.clear_btn, small_font, theme::TEXT_PRIMARY, DT_CENTER | DT_VCENTER);
+        if one_bar {
+            draw_search_icon(
+                mem,
+                cr.search_well.left + px(dpi, 18),
+                (cr.search_well.top + cr.search_well.bottom) / 2 - px(dpi, 1),
+                dpi,
+                theme::ACCENT,
+            );
         }
+        if has_text {
+            if hov(Hit::Clear) {
+                theme::fill_round_rect(mem, &cr.clear_btn, px(dpi, 7), theme::BG_ELEV, None);
+            }
+            draw_glyph(
+                mem,
+                GLYPH_CLEAR,
+                cr.clear_btn,
+                icon_small_font,
+                if hov(Hit::Clear) { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
+            );
+        }
+        let sbg = if hov(Hit::Settings) { theme::BG_ACTIVE } else { theme::BG_ELEV };
+        theme::fill_round_rect(mem, &cr.settings_btn, px(dpi, 7), sbg, None);
+        draw_glyph(
+            mem,
+            GLYPH_SETTINGS,
+            cr.settings_btn,
+            icon_font,
+            if hov(Hit::Settings) { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY },
+        );
 
-        // Preview & Help buttons
-        let (pbg, pfg) = if preview_on {
-            (if hover == Some(Hit::Preview) { theme::ACCENT_HOVER } else { theme::ACCENT }, theme::ACCENT_FG)
-        } else {
-            (if hover == Some(Hit::Preview) { theme::BG_ACTIVE } else { theme::BG_ELEV }, theme::TEXT_PRIMARY)
-        };
-        theme::fill_round_rect(mem, &cr.preview_btn, px(dpi, 8), pbg, None);
-        draw_label(mem, "Preview", cr.preview_btn, small_bold_font, pfg, DT_CENTER | DT_VCENTER);
-
-        let (hbg, hfg) = if show_help {
-            (if hover == Some(Hit::Help) { theme::ACCENT_HOVER } else { theme::ACCENT }, theme::ACCENT_FG)
-        } else {
-            (if hover == Some(Hit::Help) { theme::BG_ACTIVE } else { theme::BG_ELEV }, theme::TEXT_PRIMARY)
-        };
-        theme::fill_round_rect(mem, &cr.help_btn, px(dpi, 8), hbg, None);
-        draw_label(mem, "?", cr.help_btn, semi_font, hfg, DT_CENTER | DT_VCENTER);
-
-        // 3. Segmented pill filter track (#131417 recessed)
-        theme::fill_round_rect(mem, &cr.filter_track, px(dpi, 9), theme::BG_CANVAS, None);
-        for (i, f) in Filter::ALL.iter().enumerate() {
-            let r = cr.filter_btns[i];
-            let active = *f == filter;
-            if active {
-                theme::fill_round_rect(mem, &r, px(dpi, 7), theme::ACCENT, None);
-                draw_label(mem, f.label(), r, small_bold_font, theme::ACCENT_FG, DT_CENTER | DT_VCENTER);
-            } else {
-                if hover == Some(Hit::Filter(i)) {
-                    theme::fill_round_rect(mem, &r, px(dpi, 7), theme::BG_ELEV, None);
+        // Window buttons (One bar)
+        if one_bar {
+            let zoomed = IsZoomed(hwnd).as_bool();
+            for (hit, rc, glyph) in [
+                (Hit::WinMin, cr.win_min, GLYPH_MIN),
+                (Hit::WinMax, cr.win_max, if zoomed { GLYPH_RESTORE } else { GLYPH_MAX }),
+                (Hit::WinClose, cr.win_close, GLYPH_CLOSE),
+            ] {
+                let mut fg = theme::TEXT_MUTED;
+                if hov(hit) {
+                    let bg = if hit == Hit::WinClose { theme::CLOSE_HOVER } else { theme::BG_ELEV };
+                    theme::fill_round_rect(mem, &rc, px(dpi, 7), bg, None);
+                    fg = if hit == Hit::WinClose { theme::rgb(0xff, 0xff, 0xff) } else { theme::TEXT_PRIMARY };
                 }
-                draw_label(
-                    mem,
-                    f.label(),
-                    r,
-                    small_font,
-                    if hover == Some(Hit::Filter(i)) { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY },
-                    DT_CENTER | DT_VCENTER,
-                );
+                draw_glyph(mem, glyph, rc, icon_small_font, fg);
             }
         }
 
-        // Sort button
-        let sbg = if hover == Some(Hit::Sort) { theme::BG_ACTIVE } else { theme::BG_ELEV };
-        theme::fill_round_rect(mem, &cr.sort_btn, px(dpi, 8), sbg, None);
-        let sort_label = match sort {
-            Sort::Relevance => "Sort: Relevance",
-            Sort::NameAsc => "Sort: Name ▲",
-            Sort::NameDesc => "Sort: Name ▼",
-            Sort::SizeDesc => "Sort: Size ▼",
-            Sort::SizeAsc => "Sort: Size ▲",
-            Sort::ModifiedDesc => "Sort: Modified ▼",
-            Sort::ModifiedAsc => "Sort: Modified ▲",
-            _ => "Sort: Path",
-        };
-        draw_label(mem, sort_label, cr.sort_btn, small_font, theme::TEXT_PRIMARY, DT_CENTER | DT_VCENTER);
+        // Type filters
+        theme::fill_round_rect(mem, &cr.type_track, px(dpi, 9), theme::BG_CANVAS, None);
+        for (i, (label, count)) in labels.iter().enumerate() {
+            let r = cr.type_btns[i];
+            if r.right <= r.left {
+                continue;
+            }
+            let active = Filter::ROW[i] == filter;
+            let (fg, cfg) = if active {
+                theme::fill_round_rect(mem, &r, px(dpi, 7), theme::ACCENT, None);
+                (theme::ACCENT_FG, theme::ACCENT_FG)
+            } else if hov(Hit::Type(i)) {
+                theme::fill_round_rect(mem, &r, px(dpi, 7), theme::BG_ELEV, None);
+                (theme::TEXT_PRIMARY, theme::TEXT_FAINT)
+            } else {
+                (theme::TEXT_SECONDARY, theme::TEXT_FAINT)
+            };
+            let lrc = RECT { left: r.left + px(dpi, 9), top: r.top, right: r.right, bottom: r.bottom };
+            draw_label(mem, label, lrc, if active { small_bold_font } else { small_font }, fg, DT_LEFT | DT_VCENTER);
+            if !count.is_empty() {
+                let crc = RECT { left: r.left, top: r.top, right: r.right - px(dpi, 9), bottom: r.bottom };
+                draw_label(mem, count, crc, tag_font, cfg, DT_RIGHT | DT_VCENTER);
+            }
+        }
 
-        // Header bottom divider
+        // Filter button: funnel, "Filter", and how many extra filters are on.
+        let on = chips.iter().filter(|c| c.is_some()).count();
+        if hov(Hit::FilterBtn) {
+            theme::fill_round_rect(mem, &cr.filter_btn, px(dpi, 7), theme::BG_ELEV, None);
+        }
+        let ffg = if on > 0 {
+            theme::ACCENT_TEXT
+        } else if hov(Hit::FilterBtn) {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_MUTED
+        };
+        let fb = cr.filter_btn;
+        let icon_rc = RECT { left: fb.left + px(dpi, 9), top: fb.top, right: fb.left + px(dpi, 9 + 14), bottom: fb.bottom };
+        draw_glyph(mem, GLYPH_FILTER, icon_rc, icon_font, ffg);
+        let label_rc = RECT { left: icon_rc.right + px(dpi, 5), top: fb.top, right: fb.right, bottom: fb.bottom };
+        draw_label(mem, "Filter", label_rc, small_font, ffg, DT_LEFT | DT_VCENTER);
+        if on > 0 {
+            let d = px(dpi, 16);
+            let bx = fb.right - px(dpi, 9) - d;
+            let by = (fb.top + fb.bottom - d) / 2;
+            let badge = RECT { left: bx, top: by, right: bx + d, bottom: by + d };
+            theme::fill_round_rect(mem, &badge, d, theme::ACCENT, None);
+            draw_label(mem, &on.to_string(), badge, tag_font, theme::ACCENT_FG, DT_CENTER | DT_VCENTER);
+        }
+
+        // Toast / status, right of the type filters
+        draw_label(mem, &status, cr.toast, small_font, theme::TEXT_MUTED, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
+
+        // Chips row
+        for (i, c) in chips.iter().enumerate() {
+            let Some(text) = c else { continue };
+            let r = cr.chips[i];
+            theme::fill_round_rect(mem, &r, r.bottom - r.top, theme::ACCENT_SOFT, None);
+            let trc = RECT { left: r.left + px(dpi, 11), top: r.top, right: r.right, bottom: r.bottom };
+            draw_label(mem, text, trc, small_font, theme::ACCENT_TEXT, DT_LEFT | DT_VCENTER);
+            let d = px(dpi, 16);
+            let xr = RECT {
+                left: r.right - px(dpi, 6) - d,
+                top: (r.top + r.bottom - d) / 2,
+                right: r.right - px(dpi, 6),
+                bottom: (r.top + r.bottom + d) / 2,
+            };
+            let xfg = if hov(Hit::Chip(i)) {
+                theme::fill_round_rect(mem, &xr, d, theme::ACCENT, None);
+                theme::ACCENT_FG
+            } else {
+                theme::ACCENT_TEXT
+            };
+            draw_glyph(mem, GLYPH_CLEAR, xr, icon_small_font, xfg);
+        }
+        if cr.clear_all.right > cr.clear_all.left {
+            if hov(Hit::ClearAll) {
+                theme::fill_round_rect(mem, &cr.clear_all, px(dpi, 6), theme::BG_ELEV, None);
+            }
+            let fg = if hov(Hit::ClearAll) { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED };
+            draw_label(mem, "Clear all", cr.clear_all, small_font, fg, DT_CENTER | DT_VCENTER);
+        }
+
         let hdiv = RECT { left: 0, top: cr.header.bottom - 1, right: cw, bottom: cr.header.bottom };
         theme::fill_rect_color(mem, &hdiv, theme::DIVIDER);
 
-        // 4. Custom matte column header strip
-        theme::fill_rect_color(mem, &cr.col_header, theme::BG_CHROME);
+        // Column header
+        theme::fill_rect_color(mem, &cr.col_header, theme::BG_CARD);
         let cdiv = RECT { left: 0, top: cr.col_header.bottom - 1, right: cr.col_header.right, bottom: cr.col_header.bottom };
         theme::fill_rect_color(mem, &cdiv, theme::DIVIDER);
-        let name_h = match sort {
-            Sort::NameAsc => "NAME & PATH ▲",
-            Sort::NameDesc => "NAME & PATH ▼",
-            _ => "NAME & PATH",
-        };
-        let size_h = match sort {
-            Sort::SizeDesc => "SIZE ▼",
-            Sort::SizeAsc => "SIZE ▲",
-            _ => "SIZE",
-        };
-        let mod_h = match sort {
-            Sort::ModifiedDesc => "MODIFIED ▼",
-            Sort::ModifiedAsc => "MODIFIED ▲",
-            _ => "MODIFIED",
-        };
-        draw_label(
-            mem,
-            name_h,
-            cr.col_name,
-            small_bold_font,
-            if hover == Some(Hit::ColName) { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
-            DT_LEFT | DT_VCENTER,
-        );
-        draw_label(
-            mem,
-            size_h,
-            cr.col_size,
-            small_bold_font,
-            if hover == Some(Hit::ColSize) { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
-            DT_RIGHT | DT_VCENTER,
-        );
-        draw_label(
-            mem,
-            mod_h,
-            cr.col_modified,
-            small_bold_font,
-            if hover == Some(Hit::ColModified) { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
-            DT_RIGHT | DT_VCENTER,
-        );
-
-        // 5. Inline F1 Shortcuts Drawer
-        if show_help && cr.help_drawer.bottom > cr.help_drawer.top {
-            theme::fill_rect_color(mem, &cr.help_drawer, theme::BG_PANEL);
-            let ddiv = RECT { left: 0, top: cr.help_drawer.top, right: cw, bottom: cr.help_drawer.top + 1 };
-            theme::fill_rect_color(mem, &ddiv, theme::DIVIDER);
-            let hk = if hotkey.is_empty() { "(none)" } else { hotkey.as_str() };
-            let items: [(&str, &str); 6] = [
-                ("Show / hide", hk),
-                ("Focus search", "Alt+D / Ctrl+L"),
-                ("Quick open #1–#9", "Ctrl+1..9"),
-                ("Copy folder / name", "Ctrl+Shift+C / N"),
-                ("Extensions", "ext:pdf;docx"),
-                ("Size / date", "size:>50mb · dm:today"),
-            ];
-            let cols = 3;
-            let col_w = ((cw - px(dpi, 28)) / cols).max(120);
-            let row_h = px(dpi, 26);
-            for (idx, (label, key)) in items.iter().enumerate() {
-                let c = (idx % cols as usize) as i32;
-                let r = (idx / cols as usize) as i32;
-                let x = px(dpi, 14) + c * col_w;
-                let y = cr.help_drawer.top + px(dpi, 14) + r * row_h;
-                let k_w = px(dpi, 126).min(col_w / 2);
-                let lrc = RECT { left: x, top: y, right: x + col_w - k_w - px(dpi, 16), bottom: y + px(dpi, 20) };
-                let krc = RECT { left: lrc.right + px(dpi, 4), top: y, right: x + col_w - px(dpi, 12), bottom: y + px(dpi, 20) };
-                draw_label(mem, label, lrc, small_font, theme::TEXT_SECONDARY, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-                theme::fill_round_rect(mem, &krc, px(dpi, 4), theme::BG_ELEV, None);
-                draw_label(mem, key, krc, mono_font, theme::TEXT_PRIMARY, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-        }
-
-        // 6. Matte Footer Bar
-        theme::fill_rect_color(mem, &cr.footer, theme::BG_CHROME);
-        let fdiv = RECT { left: 0, top: cr.footer.top, right: cw, bottom: cr.footer.top + 1 };
-        theme::fill_rect_color(mem, &fdiv, theme::DIVIDER);
-        let hints_w = if cw > px(dpi, 720) { px(dpi, 360) } else { 0 };
-        let left_rc =
-            RECT { left: px(dpi, 14), top: cr.footer.top, right: (cw - hints_w - px(dpi, 14)).max(px(dpi, 14)), bottom: cr.footer.bottom };
-        draw_label(mem, &status_text, left_rc, small_font, theme::TEXT_SECONDARY, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-        if hints_w > 0 {
-            let right_rc = RECT { left: cw - hints_w - px(dpi, 14), top: cr.footer.top, right: cw - px(dpi, 14), bottom: cr.footer.bottom };
-            draw_label(
-                mem,
-                "↵ Open  ·  Ctrl+↵ Reveal  ·  Ctrl+Shift+T Terminal  ·  Ctrl+C Path",
-                right_rc,
-                small_font,
-                theme::TEXT_MUTED,
-                DT_RIGHT | DT_VCENTER,
-            );
+        let heads: [(&str, Sort, Sort); 4] = [
+            ("Name", Sort::NameAsc, Sort::NameDesc),
+            ("Folder", Sort::PathAsc, Sort::PathDesc),
+            ("Size", Sort::SizeAsc, Sort::SizeDesc),
+            ("Modified", Sort::ModifiedAsc, Sort::ModifiedDesc),
+        ];
+        for (i, (name, up, down)) in heads.iter().enumerate() {
+            let text = if sort == *up {
+                format!("{name} ▲")
+            } else if sort == *down {
+                format!("{name} ▼")
+            } else {
+                (*name).to_owned()
+            };
+            let fg = if hov(Hit::Col(i)) || sort == *up || sort == *down { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED };
+            let align = if i >= 2 { DT_RIGHT } else { DT_LEFT };
+            let mut rc = cr.cols[i];
+            rc.bottom -= 1;
+            draw_label(mem, &text, rc, small_bold_font, fg, align | DT_VCENTER);
         }
 
         let _ = BitBlt(hdc, 0, 0, cw, ch, Some(mem), 0, 0, SRCCOPY);
@@ -1198,47 +1431,36 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
     }
-    let _ = font;
 }
 
 fn hit_test_chrome(pt: POINT) -> Option<Hit> {
     with(|a| {
         let cr = a.chrome;
-        if a.available_update.is_some() && !a.banner_dismissed {
-            if pt_in_rect(&cr.banner_install, pt) {
-                return Some(Hit::BannerInstall);
-            }
-            if pt_in_rect(&cr.banner_later, pt) {
-                return Some(Hit::BannerLater);
-            }
+        let has_banner = a.available_update.is_some() && !a.banner_dismissed;
+        let one_bar = a.settings.one_bar;
+        let has_text = !search_text(a.edit).is_empty();
+        let mut hits: Vec<(Hit, RECT)> = Vec::with_capacity(24);
+        if has_banner {
+            hits.push((Hit::BannerInstall, cr.banner_install));
+            hits.push((Hit::BannerLater, cr.banner_later));
         }
-        if !search_text(a.edit).is_empty() && pt_in_rect(&cr.clear_btn, pt) {
-            return Some(Hit::Clear);
+        if has_text {
+            hits.push((Hit::Clear, cr.clear_btn));
         }
-        if pt_in_rect(&cr.preview_btn, pt) {
-            return Some(Hit::Preview);
+        hits.push((Hit::Settings, cr.settings_btn));
+        if one_bar {
+            hits.extend([(Hit::WinMin, cr.win_min), (Hit::WinMax, cr.win_max), (Hit::WinClose, cr.win_close)]);
         }
-        if pt_in_rect(&cr.help_btn, pt) {
-            return Some(Hit::Help);
+        hits.extend(cr.type_btns.iter().enumerate().map(|(i, r)| (Hit::Type(i), *r)));
+        hits.push((Hit::FilterBtn, cr.filter_btn));
+        // A chip's hit area is its ✕.
+        for (i, r) in cr.chips.iter().enumerate() {
+            let d = px(a.dpi, 16) + px(a.dpi, 6);
+            hits.push((Hit::Chip(i), RECT { left: r.right - d - px(a.dpi, 2), ..*r }));
         }
-        for (i, r) in cr.filter_btns.iter().enumerate() {
-            if pt_in_rect(r, pt) {
-                return Some(Hit::Filter(i));
-            }
-        }
-        if pt_in_rect(&cr.sort_btn, pt) {
-            return Some(Hit::Sort);
-        }
-        if pt_in_rect(&cr.col_name, pt) {
-            return Some(Hit::ColName);
-        }
-        if pt_in_rect(&cr.col_size, pt) {
-            return Some(Hit::ColSize);
-        }
-        if pt_in_rect(&cr.col_modified, pt) {
-            return Some(Hit::ColModified);
-        }
-        None
+        hits.push((Hit::ClearAll, cr.clear_all));
+        hits.extend(cr.cols.iter().enumerate().map(|(i, r)| (Hit::Col(i), *r)));
+        hits.into_iter().find(|(_, r)| r.right > r.left && pt_in_rect(r, pt)).map(|(h, _)| h)
     })
     .flatten()
 }
@@ -1253,34 +1475,36 @@ fn handle_chrome_click(hwnd: HWND, hit: Hit) {
                 }
             }
         }
-        Hit::Preview => toggle_preview(),
-        Hit::Help => toggle_help(hwnd),
-        Hit::Filter(i) => {
-            if let Some(&f) = Filter::ALL.get(i) {
-                with(|a| a.filter = f);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                start_search(hwnd);
-            }
-        }
-        Hit::Sort => {
+        Hit::Settings => open_settings(hwnd),
+        Hit::WinMin => unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        },
+        Hit::WinMax => unsafe {
+            let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+        },
+        Hit::WinClose => unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        Hit::Type(i) => set_type_filter(hwnd, i),
+        Hit::FilterBtn => filter_menu(hwnd),
+        Hit::Chip(i) => {
             with(|a| {
-                a.sort = match a.sort {
-                    Sort::Relevance => Sort::NameAsc,
-                    Sort::NameAsc | Sort::NameDesc => Sort::SizeDesc,
-                    Sort::SizeDesc | Sort::SizeAsc => Sort::ModifiedDesc,
-                    _ => Sort::Relevance,
-                };
+                if i == 0 {
+                    a.date_filter = None;
+                } else {
+                    a.size_filter = None;
+                }
             });
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            start_search(hwnd);
+            filters_changed(hwnd);
         }
-        Hit::ColName => column_click(0),
-        Hit::ColSize => column_click(2),
-        Hit::ColModified => column_click(3),
+        Hit::ClearAll => {
+            with(|a| {
+                a.date_filter = None;
+                a.size_filter = None;
+            });
+            filters_changed(hwnd);
+        }
+        Hit::Col(c) => column_click(c),
         Hit::BannerInstall => {
             if let Some(v) = with(|a| a.available_update).flatten() {
                 prompt_and_install_update(hwnd, v);
@@ -1293,7 +1517,92 @@ fn handle_chrome_click(hwnd: HWND, hit: Hit) {
     }
 }
 
-// ---- Owner-drawn two-line virtual list rows ---------------------------------------------
+fn set_type_filter(hwnd: HWND, i: usize) {
+    let Some(&f) = Filter::ROW.get(i) else { return };
+    with(|a| a.filter = f);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    start_search(hwnd);
+}
+
+/// A Modified or Size filter was added or removed: the chip row may appear or go.
+fn filters_changed(hwnd: HWND) {
+    layout(hwnd);
+    start_search(hwnd);
+}
+
+/// The Filter button's menu: Modified and Size choices; picking the ticked one turns it off.
+fn filter_menu(hwnd: HWND) {
+    let Some((rc, date, size)) = with(|a| (a.chrome.filter_btn, a.date_filter, a.size_filter)) else { return };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
+            let t = wide(text);
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
+        };
+        add(0, "Modified", MF_STRING | MF_GRAYED);
+        for (i, (label, _)) in DATES.iter().enumerate() {
+            add(CMD_DATE + i, label, MF_STRING | if date == Some(i) { MF_CHECKED } else { MF_UNCHECKED });
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(0, "Size", MF_STRING | MF_GRAYED);
+        for (i, (label, _)) in SIZES.iter().enumerate() {
+            add(CMD_SIZE + i, label, MF_STRING | if size == Some(i) { MF_CHECKED } else { MF_UNCHECKED });
+        }
+        let mut pt = POINT { x: rc.right, y: rc.bottom + 4 };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let picked =
+            TrackPopupMenuEx(menu, (TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0, pt.x, pt.y, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        let changed = with(|a| match picked {
+            p if (CMD_DATE..CMD_DATE + DATES.len()).contains(&p) => {
+                let i = p - CMD_DATE;
+                a.date_filter = if a.date_filter == Some(i) { None } else { Some(i) };
+                true
+            }
+            p if (CMD_SIZE..CMD_SIZE + SIZES.len()).contains(&p) => {
+                let i = p - CMD_SIZE;
+                a.size_filter = if a.size_filter == Some(i) { None } else { Some(i) };
+                true
+            }
+            _ => false,
+        })
+        .unwrap_or(false);
+        if changed {
+            filters_changed(hwnd);
+        }
+    }
+}
+
+/// Settings has no page of its own yet: open `window.ini` in Notepad.
+fn open_settings(hwnd: HWND) {
+    sync_settings_from_disk(hwnd);
+    with(|a| a.settings_mtime = a.settings.save());
+    if let Some(p) = settings::path() {
+        let w = wide(&p.display().to_string());
+        unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                Some(hwnd),
+                w!("open"),
+                w!("notepad.exe"),
+                PCWSTR(w.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// Is `pt` (client coordinates) on empty header space, where dragging moves the window?
+fn is_caption(pt: POINT) -> bool {
+    let Some((header, banner, well)) = with(|a| (a.chrome.header, a.chrome.banner, a.chrome.search_well)) else {
+        return false;
+    };
+    pt_in_rect(&header, pt) && !pt_in_rect(&banner, pt) && !pt_in_rect(&well, pt) && hit_test_chrome(pt).is_none()
+}
+
+// ---- Owner-drawn virtual list rows -------------------------------------------------------
 
 unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
     let row = dis.itemID as usize;
@@ -1303,8 +1612,8 @@ unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
     if w <= 0 || h <= 0 {
         return;
     }
-
     let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let now = fmt::to_filetime(std::time::SystemTime::now());
     let data = with(|a| {
         let r = a.rows.get(row)?;
         let path = quicksearch_proto::wtf8::to_string_lossy(&r.path).into_owned();
@@ -1313,116 +1622,81 @@ unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
         let name = name.to_owned();
         let folder = folder.to_owned();
         let size = r.size.filter(|_| !is_dir).map(fmt::size).unwrap_or_default();
-        let modified = r.modified.map(fmt::filetime).unwrap_or_default();
+        let modified = r.modified.map(|m| fmt::age(m, now)).unwrap_or_default();
         let icon = icon_index(a, &name, is_dir);
-        let pinned = row < a.pinned && !a.recent;
-        let hovered = a.hovered_row == Some(row);
+        let recent = row < a.pinned && !a.recent;
         Some((
             a.dpi,
             a.sys_images,
-            a.font,
-            a.semi_font,
-            a.bold_font,
-            a.small_font,
-            a.small_bold_font,
+            (a.row_font, a.row_bold_font, a.tag_font),
             a.match_terms.clone(),
-            name,
-            folder,
-            size,
-            modified,
+            (name, folder, size, modified),
             icon,
-            pinned,
-            hovered,
+            recent,
+            a.hovered_row == Some(row),
+            a.settings.striped && row % 2 == 1,
         ))
     })
     .flatten();
-
-    let Some((
-        dpi,
-        sys_images,
-        font,
-        semi_font,
-        bold_font,
-        small_font,
-        small_bold_font,
-        terms,
-        name,
-        folder,
-        size,
-        modified,
-        icon,
-        pinned,
-        hovered,
-    )) = data
-    else {
+    let Some((dpi, sys_images, fonts, terms, texts, icon, recent, hovered, striped)) = data else {
         unsafe { theme::fill_rect_color(dis.hDC, &rc, theme::BG_CARD) };
         return;
     };
+    let (row_font, row_bold, tag_font) = fonts;
+    let (name, folder, size, modified) = texts;
 
     unsafe {
         let mem = CreateCompatibleDC(Some(dis.hDC));
         let bmp = CreateCompatibleBitmap(dis.hDC, w, h);
         let old_bmp = SelectObject(mem, bmp.into());
-
         let local = RECT { left: 0, top: 0, right: w, bottom: h };
-        theme::fill_rect_color(mem, &local, theme::BG_CARD);
-
-        // Rounded row surface on selection or hover
-        let inset_x = px(dpi, 6);
-        let inset_y = px(dpi, 2);
-        let pill = RECT { left: inset_x, top: inset_y, right: w - inset_x, bottom: h - inset_y };
-        if selected {
-            theme::fill_round_rect(mem, &pill, px(dpi, 8), theme::BG_ACTIVE, None);
-            let bar = RECT { left: pill.left, top: pill.top + px(dpi, 4), right: pill.left + px(dpi, 3), bottom: pill.bottom - px(dpi, 4) };
-            theme::fill_rect_color(mem, &bar, theme::ACCENT);
+        let bg = if selected {
+            theme::BG_ACTIVE
         } else if hovered {
-            theme::fill_round_rect(mem, &pill, px(dpi, 8), theme::BG_ELEV, None);
+            theme::BG_ELEV
+        } else if striped {
+            theme::BG_ZEBRA
+        } else {
+            theme::BG_CARD
+        };
+        theme::fill_rect_color(mem, &local, bg);
+        if selected {
+            let bar = RECT { left: 0, top: 0, right: px(dpi, 2), bottom: h };
+            theme::fill_rect_color(mem, &bar, theme::ACCENT);
         }
 
-        // System icon (16x16 centered vertically)
-        let icon_x = pill.left + px(dpi, 10);
-        let icon_y = (h - 16) / 2;
+        let cols = row_columns(w, dpi);
+        // Name: icon, highlighted name, Recent tag
+        let (nl, nr) = cols[0];
+        let (mut iw, mut ih) = (16, 16);
         if sys_images.0 != 0 {
-            let _ = ImageList_Draw(sys_images, icon, mem, icon_x, icon_y, ILD_TRANSPARENT);
+            let _ = ImageList_GetIconSize(sys_images, Some(&mut iw), Some(&mut ih));
+            let _ = ImageList_Draw(sys_images, icon, mem, nl, (h - ih) / 2, ILD_TRANSPARENT);
         }
-
-        // Right-aligned metadata columns (Size + Modified)
-        let mod_w = px(dpi, 108);
-        let size_w = px(dpi, 76);
-        let right_pad = pill.right - px(dpi, 10);
-        let mod_rc = RECT { left: (right_pad - mod_w).max(0), top: 0, right: right_pad, bottom: h };
-        let size_rc = RECT { left: (mod_rc.left - size_w).max(0), top: 0, right: mod_rc.left - px(dpi, 6), bottom: h };
-
-        if !modified.is_empty() {
-            draw_label(mem, &modified, mod_rc, small_font, theme::TEXT_MUTED, DT_RIGHT | DT_VCENTER);
+        let text_left = nl + iw + px(dpi, 7);
+        let tag_w = if recent { text_w(tag_font, "Recent") + px(dpi, 12) } else { 0 };
+        let name_right = if recent { (nr - tag_w - px(dpi, 7)).max(text_left) } else { nr };
+        // Text-high rects, so a match's highlight hugs the text instead of filling the row.
+        let th = px(dpi, 18);
+        let (tt, tb) = ((h - th) / 2, (h + th) / 2);
+        let name_rc = RECT { left: text_left, top: tt, right: name_right, bottom: tb };
+        let end_x = theme::draw_highlighted_text(mem, &name, &terms, name_rc, row_font, row_bold, theme::TEXT_PRIMARY);
+        if recent {
+            let th = px(dpi, 16);
+            let tx = end_x + px(dpi, 7);
+            let tag = RECT { left: tx, top: (h - th) / 2, right: tx + tag_w, bottom: (h + th) / 2 };
+            theme::fill_round_rect(mem, &tag, px(dpi, 6), if selected { theme::BG_CANVAS } else { theme::BG_ELEV }, None);
+            draw_label(mem, "Recent", tag, tag_font, theme::TEXT_MUTED, DT_CENTER | DT_VCENTER);
         }
-        if !size.is_empty() {
-            draw_label(mem, &size, size_rc, small_font, theme::TEXT_SECONDARY, DT_RIGHT | DT_VCENTER);
-        }
-
-        // Two-line Name + Folder path
-        let text_left = icon_x + px(dpi, 26);
-        let text_right = (size_rc.left - px(dpi, 8)).max(text_left);
-        let pin_w = if pinned { px(dpi, 48) } else { 0 };
-        let name_max_r = (text_right - if pinned { pin_w + px(dpi, 6) } else { 0 }).max(text_left);
-        let line1 = RECT { left: text_left, top: px(dpi, 6), right: name_max_r, bottom: px(dpi, 25) };
-        let line2 = RECT { left: text_left, top: px(dpi, 25), right: text_right, bottom: h - px(dpi, 5) };
-
-        let name_font = if pinned { semi_font } else { font };
-        let end_x = theme::draw_highlighted_text(mem, &name, &terms, line1, name_font, bold_font, theme::TEXT_PRIMARY);
-
-        if pinned && end_x + px(dpi, 6) + pin_w <= text_right {
-            let badge = RECT {
-                left: end_x + px(dpi, 6),
-                top: line1.top + px(dpi, 2),
-                right: end_x + px(dpi, 6) + pin_w,
-                bottom: line1.bottom - px(dpi, 2),
-            };
-            theme::fill_round_rect(mem, &badge, px(dpi, 4), theme::PIN_BG, None);
-            draw_label(mem, "Pinned", badge, small_bold_font, theme::ACCENT_FG, DT_CENTER | DT_VCENTER);
-        }
-
-        draw_label(mem, &folder, line2, small_font, theme::TEXT_MUTED, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS);
+        // Folder
+        let (fl, fr) = cols[1];
+        let folder_rc = RECT { left: fl, top: tt, right: fr, bottom: tb };
+        draw_label(mem, &folder, folder_rc, row_font, theme::TEXT_MUTED, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS);
+        // Size, Modified
+        let (sl, sr) = cols[2];
+        draw_label(mem, &size, RECT { left: sl, top: 0, right: sr, bottom: h }, row_font, theme::TEXT_SECONDARY, DT_RIGHT | DT_VCENTER);
+        let (ml, mr) = cols[3];
+        draw_label(mem, &modified, RECT { left: ml, top: 0, right: mr, bottom: h }, row_font, theme::TEXT_MUTED, DT_RIGHT | DT_VCENTER);
 
         let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
@@ -1430,6 +1704,16 @@ unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
         let _ = DeleteDC(mem);
     }
     maybe_load_more(row);
+}
+
+/// Which column of the list is at list-client `x` (0 Name, 1 Folder, 2 Size, 3 Modified).
+fn column_at(x: i32) -> Option<usize> {
+    let (list, dpi) = with(|a| (a.list, a.dpi))?;
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(list, &mut rc);
+    }
+    row_columns(rc.right, dpi).iter().position(|&(l, r)| x >= l && x < r)
 }
 
 // ---- Tray icon and hotkey ---------------------------------------------------------------
@@ -1485,10 +1769,10 @@ fn add_tray_icon(hwnd: HWND) {
     }
 }
 
-/// Registers the hotkey from the settings, or `Ctrl+Alt+F` (then `Ctrl+Alt+Space`) if that one is taken.
+/// Registers the hotkey from the settings, or `Alt+Space` / `Ctrl+Alt+F` / `Ctrl+Alt+Space` if that one is taken.
 fn register_hotkey(hwnd: HWND) {
     let wanted = with(|a| a.settings.hotkey.clone()).unwrap_or_default();
-    for key in [wanted.as_str(), "Ctrl+Alt+F", "Ctrl+Alt+Space"] {
+    for key in [wanted.as_str(), "Alt+Space", "Ctrl+Alt+F", "Ctrl+Alt+Space"] {
         let Some((mods, vk)) = settings::parse_hotkey(key) else {
             continue;
         };
@@ -1509,7 +1793,6 @@ fn tray_menu(hwnd: HWND) {
         let show_label = wide(&if hotkey.is_empty() { "Show Quick Search".to_owned() } else { format!("Show Quick Search\t{hotkey}") });
         let auto = wide("Start with Windows");
         let settings_label = wide("Edit settings…");
-        let help_label = wide("Shortcuts & filters…\tF1");
         let update_label = wide(&match (avail, state) {
             (_, UpdateState::Checking) => "Checking for updates…".to_owned(),
             (_, UpdateState::Downloading(v)) => format!("Downloading update v{v}…"),
@@ -1521,7 +1804,6 @@ fn tray_menu(hwnd: HWND) {
         let checked = if settings::autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | checked, CMD_AUTOSTART, PCWSTR(auto.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(settings_label.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_HELP, PCWSTR(help_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let update_flags = if state != UpdateState::Idle { MF_STRING | MF_GRAYED } else { MF_STRING };
         let _ = AppendMenuW(menu, update_flags, CMD_UPDATE, PCWSTR(update_label.as_ptr()));
@@ -1559,11 +1841,6 @@ fn msg_box(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT
         let owner = if IsWindowVisible(hwnd).as_bool() { Some(hwnd) } else { None };
         MessageBoxW(owner, PCWSTR(t.as_ptr()), PCWSTR(cap.as_ptr()), flags | MB_SETFOREGROUND)
     }
-}
-
-fn toggle_help(hwnd: HWND) {
-    with(|a| a.show_help = !a.show_help);
-    layout(hwnd);
 }
 
 fn start_update_check(hwnd: HWND, manual: bool) {
@@ -1685,7 +1962,12 @@ fn search_text(edit: HWND) -> String {
     }
 }
 
-/// Starts a search for what's in the box + active filter pill (or the recent list if both are empty).
+/// The search text for the box plus the Modified / Size filters plus `clause` (a type filter).
+fn combine(parts: &[&str]) -> String {
+    parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Starts a search for what's in the box and the filters (or the recent list if all are empty).
 fn start_search(hwnd: HWND) {
     let Some(edit) = with(|a| a.edit) else { return };
     let raw_text = search_text(edit);
@@ -1694,25 +1976,29 @@ fn start_search(hwnd: HWND) {
         a.loading_more = false;
         a.search_due = false;
         a.match_terms = theme::extract_match_terms(&raw_text);
-        let clause = a.filter.query_clause();
-        let trimmed = raw_text.trim();
-        if trimmed.is_empty() && clause.is_empty() {
+        let date = a.date_filter.map(|i| DATES[i].1).unwrap_or("");
+        let size = a.size_filter.map(|i| SIZES[i].1).unwrap_or("");
+        let base = combine(&[&raw_text, date, size]);
+        let text = combine(&[&base, a.filter.query_clause()]);
+        if text.is_empty() {
+            a.counts.clear();
             a.worker.send(Job::Recent { generation: a.generation });
         } else {
-            let combined = match (trimmed.is_empty(), clause.is_empty()) {
-                (true, _) => clause.to_owned(),
-                (false, true) => raw_text,
-                (false, false) => format!("{trimmed} {clause}"),
+            let counts = if a.settings.type_counts && !base.is_empty() {
+                Filter::ROW.iter().map(|f| combine(&[&base, f.query_clause()])).collect()
+            } else {
+                a.counts.clear();
+                Vec::new()
             };
             a.req = QueryRequest {
-                text: combined,
+                text,
                 offset: 0,
                 max: worker::PAGE,
                 sort: a.sort,
                 options: QueryOptions { fuzzy: true, ..Default::default() },
                 fields: worker::FIELDS,
             };
-            a.worker.send(Job::Query { generation: a.generation, req: a.req.clone() });
+            a.worker.send(Job::Query { generation: a.generation, req: a.req.clone(), counts });
         }
     });
     unsafe {
@@ -1747,6 +2033,20 @@ fn take_results() {
 }
 
 fn apply_batch(b: Batch) {
+    if let Some(counts) = b.counts {
+        if let Some(hwnd) = with(|a| {
+            if b.generation != a.generation {
+                return None;
+            }
+            a.counts = counts;
+            Some(a.hwnd)
+        })
+        .flatten()
+        {
+            layout(hwnd);
+        }
+        return;
+    }
     let Some(update) = with(|a| {
         if b.generation != a.generation {
             return None;
@@ -1780,7 +2080,8 @@ fn apply_batch(b: Batch) {
         return;
     };
     let (list, n, append) = update;
-    let pending = if append { None } else { with(|a| if a.loaded_generation == a.generation { a.open_pending.take() } else { None }).flatten() };
+    let pending =
+        if append { None } else { with(|a| if a.loaded_generation == a.generation { a.open_pending.take() } else { None }).flatten() };
     let flags = if append { LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL } else { 0 };
     send(list, LVM_SETITEMCOUNT, n, flags as isize);
     if !append {
@@ -1804,40 +2105,34 @@ fn apply_batch(b: Batch) {
     }
 }
 
-fn build_status_text(a: &App) -> String {
+/// The short message right of the type filters: a toast, a download, or an error while rows
+/// are still shown (an empty list shows its error itself).
+fn status_text(a: &App) -> String {
     if let Some(t) = &a.toast {
         return t.clone();
     }
     if let UpdateState::Downloading(v) = a.update_state {
         return format!("Downloading Quick Search v{v}…");
     }
-    if let Some(e) = &a.error {
-        return e.clone();
-    }
-    if a.recent {
-        if a.rows.is_empty() {
-            "Recently opened files appear here".into()
-        } else {
-            format!("Recently opened  ·  {}", fmt::group(a.rows.len() as u64))
-        }
-    } else {
-        let mut s = format!(
-            "{} {}  ·  {:.1} ms",
-            fmt::group(a.total),
-            if a.total == 1 { "result" } else { "results" },
-            a.elapsed_us as f64 / 1000.0
-        );
-        if a.pinned > 0 {
-            s.push_str(&format!("  ·  {} pinned", a.pinned));
-        }
-        s
+    match &a.error {
+        Some(e) if !a.rows.is_empty() => e.clone(),
+        _ => String::new(),
     }
 }
 
+/// What the empty list says.
+fn empty_text(a: &App) -> String {
+    if let Some(e) = &a.error {
+        return e.clone();
+    }
+    if a.recent { "Files you open from here show up here".into() } else { "No matches".into() }
+}
+
 fn update_status() {
-    if let Some((hwnd, footer)) = with(|a| (a.hwnd, a.chrome.footer)) {
+    if let Some((hwnd, toast, list)) = with(|a| (a.hwnd, a.chrome.toast, a.list)) {
         unsafe {
-            let _ = InvalidateRect(Some(hwnd), Some(&footer), false);
+            let _ = InvalidateRect(Some(hwnd), Some(&toast), false);
+            let _ = InvalidateRect(Some(list), None, false);
         }
     }
 }
@@ -2025,18 +2320,23 @@ fn open_row(index: usize) {
     }
 }
 
+/// Esc: clear the search box, then the filters, then hide.
 fn handle_escape(hwnd: HWND) {
-    let Some((edit, filter, show_help)) = with(|a| (a.edit, a.filter, a.show_help)) else { return };
+    let Some((edit, filtered)) = with(|a| (a.edit, a.filter != Filter::All || a.date_filter.is_some() || a.size_filter.is_some())) else {
+        return;
+    };
     if !search_text(edit).is_empty() {
         unsafe {
             let _ = SetWindowTextW(edit, PCWSTR::null());
             let _ = SetFocus(Some(edit));
         }
-    } else if filter != Filter::All {
-        with(|a| a.filter = Filter::All);
-        start_search(hwnd);
-    } else if show_help {
-        toggle_help(hwnd);
+    } else if filtered {
+        with(|a| {
+            a.filter = Filter::All;
+            a.date_filter = None;
+            a.size_filter = None;
+        });
+        filters_changed(hwnd);
     } else {
         hide(hwnd);
     }
@@ -2285,7 +2585,7 @@ unsafe fn paint_preview(hwnd: HWND, hdc: HDC) {
         }
 
         draw_label(mem, &name, l.title, semi_font, theme::TEXT_PRIMARY, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-        draw_label(mem, &folder, l.folder, small_font, theme::TEXT_MUTED, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS);
+        draw_label(mem, &folder, l.folder, small_font, theme::TEXT_MUTED, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS);
 
         // Quick-action buttons (solid opaque matte colors)
         let obg = if hover == Some(PreviewHit::Open) { theme::ACCENT_HOVER } else { theme::ACCENT };
@@ -2373,7 +2673,8 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
     let Some((edit, list)) = with(|a| (a.edit, a.list)) else {
         return false;
     };
-    // Focus search box & select all: Alt+D, Ctrl+L, Ctrl+F, Ctrl+K, F4
+    let only_ctrl = ctrl && !alt && !shift;
+    // Go to search box: Ctrl+L (also Alt+D, Ctrl+F, Ctrl+K, F4 like a browser)
     if (alt && !ctrl && vk == b'D' as u16)
         || (ctrl && !alt && !shift && matches!(vk as u8, b'L' | b'F' | b'K'))
         || (!ctrl && !alt && vk == VK_F4.0)
@@ -2384,37 +2685,62 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         send(edit, EM_SETSEL, 0, -1);
         return true;
     }
-    // Hide window: Ctrl+W
-    if ctrl && !alt && !shift && vk == b'W' as u16 {
-        hide(hwnd);
+    // Bigger / smaller / normal size: Ctrl+plus, Ctrl+minus, Ctrl+0
+    if ctrl && !alt {
+        match vk {
+            0xBB | 0x6B => {
+                zoom(hwnd, 1);
+                return true;
+            }
+            0xBD | 0x6D => {
+                zoom(hwnd, -1);
+                return true;
+            }
+            0x30 | 0x60 if !shift => {
+                zoom(hwnd, 0);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    // Open Settings: Ctrl+,
+    if only_ctrl && vk == 0xBC {
+        open_settings(hwnd);
         return true;
     }
-    // Toggle preview: Ctrl+P or Alt+P
-    if (ctrl ^ alt) && !shift && vk == b'P' as u16 {
-        toggle_preview();
-        return true;
-    }
-    // Copy folder path(s): Ctrl+Shift+C
+    // Copy folder path: Ctrl+Shift+C
     if ctrl && shift && !alt && vk == b'C' as u16 {
         copy_folder_paths(&paths_of(&selected_rows(true)));
         return true;
     }
-    // Copy file name(s): Ctrl+Shift+N
+    // Copy file name: Ctrl+Shift+N
     if ctrl && shift && !alt && vk == b'N' as u16 {
         copy_names(&selected_rows(true));
         return true;
     }
-    // Open terminal in selected folder: Ctrl+Shift+T
+    // Open terminal here: Ctrl+Shift+T
     if ctrl && shift && !alt && vk == b'T' as u16 {
         open_terminal_for_paths(&paths_of(&selected_rows(true)));
         return true;
     }
-    // Quick-open result #1..#9: Ctrl+1..9 or Alt+1..9
-    if (ctrl ^ alt) && !shift && (b'1' as u16..=b'9' as u16).contains(&vk) {
+    // Open result 1-9: Ctrl+1..9
+    if only_ctrl && (b'1' as u16..=b'9' as u16).contains(&vk) {
         open_row((vk - b'1' as u16) as usize);
         return true;
     }
-    // Tab / Shift+Tab: cycle between search box and results list
+    // Go to filter 1-9: Alt+1..9
+    if alt && !ctrl && !shift && (b'1' as u16..=b'9' as u16).contains(&vk) {
+        if let Some(hwnd) = with(|a| a.hwnd) {
+            set_type_filter(hwnd, (vk - b'1' as u16) as usize);
+        }
+        return true;
+    }
+    // Next / previous result: Ctrl+Tab / Ctrl+Shift+Tab (wraps around)
+    if ctrl && !alt && vk == VK_TAB.0 {
+        step_selection(if shift { -1 } else { 1 });
+        return true;
+    }
+    // Tab / Shift+Tab: between the search box and the results
     if !ctrl && !alt && vk == VK_TAB.0 {
         let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
         if focused == edit {
@@ -2427,17 +2753,12 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         }
         return true;
     }
-    // Refresh search: F5
+    // Search again: F5
     if !ctrl && !alt && vk == VK_F5.0 {
         start_search(hwnd);
         return true;
     }
-    // Toggle inline shortcuts & filters drawer: F1
-    if !ctrl && !alt && vk == VK_F1.0 {
-        toggle_help(hwnd);
-        return true;
-    }
-    // `/` in results list jumps back to the search box
+    // `/` in the results jumps back to the search box
     if !ctrl && !alt && !shift && vk == 0xBF {
         let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
         if focused == list {
@@ -2449,6 +2770,17 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         }
     }
     false
+}
+
+/// Moves the selection `by` rows, wrapping at either end, and focuses the list.
+fn step_selection(by: isize) {
+    let Some((list, n)) = with(|a| (a.list, a.rows.len())) else { return };
+    if n == 0 {
+        return;
+    }
+    let focused = send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+    let next = if focused < 0 { if by > 0 { 0 } else { n as isize - 1 } } else { (focused + by).rem_euclid(n as isize) };
+    focus_list(next as usize);
 }
 
 /// Moves focus from the search box into the list, selecting row `row`.
@@ -2558,6 +2890,24 @@ fn delete_word_before_caret(edit: HWND) {
 unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     unsafe {
         match msg {
+            WM_PAINT if with(|a| a.rows.is_empty()).unwrap_or(false) => {
+                let text = with(|a| empty_text(a)).unwrap_or_default();
+                let (font, dpi) = with(|a| (a.small_font, a.dpi)).unwrap_or_default();
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(h, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                theme::fill_rect_color(hdc, &rc, theme::BG_CARD);
+                let msg_rc = RECT {
+                    left: rc.left + px(dpi, 20),
+                    top: rc.top + px(dpi, 30),
+                    right: rc.right - px(dpi, 20),
+                    bottom: rc.top + px(dpi, 60),
+                };
+                draw_label(hdc, &text, msg_rc, font, theme::TEXT_MUTED, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+                let _ = EndPaint(h, &ps);
+                return LRESULT(0);
+            }
             WM_MOUSEMOVE => {
                 let mut hti = LVHITTESTINFO { pt: pt_from_lp(lp), ..Default::default() };
                 let hit = send(h, LVM_HITTEST, 0, &mut hti as *mut _ as isize);
@@ -2599,6 +2949,10 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                     }
                     return LRESULT(0);
                 }
+                if vk == 0x20 && !ctrl {
+                    toggle_preview();
+                    return LRESULT(0);
+                }
                 if ctrl && vk == b'C' as u16 {
                     copy_paths(&selected_rows(true));
                     return LRESULT(0);
@@ -2628,7 +2982,8 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                 show_context_menu(None);
                 return LRESULT(0);
             }
-            WM_CHAR if wp.0 >= 0x20 && wp.0 != 0x7F && !key_down(VK_CONTROL) => {
+            WM_CHAR if wp.0 == 0x20 => return LRESULT(0),
+            WM_CHAR if wp.0 > 0x20 && wp.0 != 0x7F && !key_down(VK_CONTROL) => {
                 if let Some(edit) = with(|a| a.edit) {
                     let _ = SetFocus(Some(edit));
                     let len = GetWindowTextLengthW(edit);
@@ -2663,6 +3018,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(r);
         }
         match msg {
+            // One bar: no title bar; the client area starts at the top of the window.
+            WM_NCCALCSIZE if wp.0 != 0 && with(|a| a.settings.one_bar).unwrap_or(false) => {
+                let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let top = params.rgrc[0].top;
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                params.rgrc[0].top = top;
+                if IsZoomed(hwnd).as_bool() {
+                    // A maximized window hangs its frame off the screen: keep the top row on it.
+                    let dpi = GetDpiForWindow(hwnd);
+                    params.rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+                return r;
+            }
+            WM_NCHITTEST if with(|a| a.settings.one_bar).unwrap_or(false) => {
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                if r.0 != HTCLIENT as isize {
+                    return r;
+                }
+                let mut pt = pt_from_lp(lp);
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                let dpi = GetDpiForWindow(hwnd);
+                let edge = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                if !IsZoomed(hwnd).as_bool() && pt.y < edge {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let corner = edge * 2;
+                    return LRESULT(if pt.x < corner {
+                        HTTOPLEFT
+                    } else if pt.x >= rc.right - corner {
+                        HTTOPRIGHT
+                    } else {
+                        HTTOP
+                    } as isize);
+                }
+                if is_caption(pt) {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                return r;
+            }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -2674,8 +3068,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MEASUREITEM => {
                 let mis = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
                 if mis.CtlType == ODT_LISTVIEW && mis.CtlID == ID_LIST as u32 {
-                    let dpi = with(|a| a.dpi).unwrap_or(96);
-                    mis.itemHeight = px(dpi, 48) as u32;
+                    let (dpi, compact) = with(|a| (a.dpi, a.settings.compact)).unwrap_or((96, true));
+                    mis.itemHeight = px(dpi, if compact { 28 } else { 36 }) as u32;
                     return LRESULT(1);
                 }
             }
@@ -2743,6 +3137,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 layout(hwnd);
                 return LRESULT(0);
             }
+            WM_ACTIVATE => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             WM_GETMINMAXINFO => {
                 let dpi = with(|a| a.dpi).unwrap_or(96);
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
@@ -2750,26 +3147,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
-                let new_dpi = hiword(wp.0).max(96);
-                let old_fonts = with(|a| {
-                    a.dpi = new_dpi;
-                    let f = make_fonts(new_dpi);
-                    let old = [a.font, a.semi_font, a.big_font, a.bold_font, a.small_font, a.small_bold_font, a.mono_font];
-                    a.font = f.regular;
-                    a.semi_font = f.semi;
-                    a.big_font = f.big;
-                    a.bold_font = f.bold;
-                    a.small_font = f.small;
-                    a.small_bold_font = f.small_bold;
-                    a.mono_font = f.mono;
-                    old
-                });
-                apply_fonts();
-                if let Some(old_fonts) = old_fonts {
-                    for o in old_fonts {
-                        let _ = DeleteObject(o.into());
-                    }
-                }
+                with(|a| a.sys_dpi = hiword(wp.0).max(96));
+                rescale(hwnd);
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 return LRESULT(0);
@@ -2793,27 +3172,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     CMD_AUTOSTART => {
                         let _ = settings::set_autostart(!settings::autostart_enabled());
                     }
-                    CMD_SETTINGS => {
-                        sync_settings_from_disk(hwnd);
-                        with(|a| a.settings_mtime = a.settings.save());
-                        if let Some(p) = settings::path() {
-                            let w = wide(&p.display().to_string());
-                            let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                                Some(hwnd),
-                                w!("open"),
-                                w!("notepad.exe"),
-                                PCWSTR(w.as_ptr()),
-                                PCWSTR::null(),
-                                SW_SHOWNORMAL,
-                            );
-                        }
-                    }
-                    CMD_HELP => {
-                        show(hwnd);
-                        if with(|a| !a.show_help).unwrap_or(false) {
-                            toggle_help(hwnd);
-                        }
-                    }
+                    CMD_SETTINGS => open_settings(hwnd),
                     CMD_UPDATE => {
                         if let Some(v) = with(|a| a.available_update).flatten() {
                             prompt_and_install_update(hwnd, v);
@@ -2872,16 +3231,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             return LRESULT(0);
                         }
                         NM_DBLCLK => {
-                            // Only a double-click on a row opens; empty space below the rows does nothing.
-                            if (*(lp.0 as *const NMITEMACTIVATE)).iItem >= 0 {
-                                open_selected(key_down(VK_CONTROL));
+                            // Only a double-click on a row does something; empty space below the rows doesn't.
+                            let act = &*(lp.0 as *const NMITEMACTIVATE);
+                            if act.iItem >= 0 {
+                                if column_at(act.ptAction.x) == Some(1) {
+                                    copy_paths(&[act.iItem as usize]);
+                                } else {
+                                    open_selected(key_down(VK_CONTROL));
+                                }
                             }
                             return LRESULT(0);
                         }
                         NM_RCLICK => {
-                            let mut pt = POINT::default();
-                            let _ = GetCursorPos(&mut pt);
-                            show_context_menu(Some(pt));
+                            let act = &*(lp.0 as *const NMITEMACTIVATE);
+                            if act.iItem >= 0 {
+                                if key_down(VK_SHIFT) {
+                                    let mut pt = POINT::default();
+                                    let _ = GetCursorPos(&mut pt);
+                                    show_context_menu(Some(pt));
+                                } else if let Some(p) = paths_of(&[act.iItem as usize]).into_iter().next()
+                                    && shell::show_in_folder(&p)
+                                {
+                                    with(|a| a.worker.send(Job::Opened(p)));
+                                }
+                            }
                             return LRESULT(0);
                         }
                         _ => {}
@@ -2969,6 +3342,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         &mut a.small_font,
                         &mut a.small_bold_font,
                         &mut a.mono_font,
+                        &mut a.row_font,
+                        &mut a.row_bold_font,
+                        &mut a.tag_font,
+                        &mut a.icon_font,
+                        &mut a.icon_small_font,
                     ] {
                         if !f.0.is_null() {
                             let _ = DeleteObject((*f).into());
