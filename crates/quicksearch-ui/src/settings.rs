@@ -3,11 +3,48 @@
 
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    Light,
+    /// Follow Windows' app mode.
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Off,
+    /// Hidden until Space shows it.
+    Space,
+    Always,
+}
+
+/// How long "Start fresh" keeps the last type filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepFilter {
+    Off,
+    Minutes(u32),
+    Always,
+}
+
+/// Folders hidden from results unless removed: (folder, why).
+pub const EXCLUDE_DEFAULTS: [(&str, &str); 9] = [
+    ("node_modules", "Code libraries"),
+    (".git", "Git files"),
+    (r"AppData\Local\Temp", "Temp files"),
+    (r"AppData\Roaming\Microsoft\Windows\Recent", "Recent shortcuts"),
+    ("__pycache__", "Python cache"),
+    (".venv", "Python libraries"),
+    ("$Recycle.Bin", "Deleted files"),
+    (r"Windows\WinSxS", "Windows system copies"),
+    ("INetCache", "Browser cache"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Like `Alt+Space` (the default; pressing it again hides the window) or `Ctrl+Shift+F`. See [`parse_hotkey`].
     pub hotkey: String,
-    pub preview: bool,
+    pub preview: PreviewMode,
     /// Last window position and size in pixels (`None` until the window was first moved).
     pub rect: Option<(i32, i32, i32, i32)>,
     /// "One bar": the search box and the window buttons share one row (no title bar).
@@ -20,6 +57,29 @@ pub struct Settings {
     pub striped: bool,
     /// Result counts on the type filters.
     pub type_counts: bool,
+    pub theme: Theme,
+    /// A preset name from `theme::ACCENTS`, or `#rrggbb`.
+    pub accent: String,
+    pub show_size: bool,
+    pub show_modified: bool,
+    /// Allow small typos.
+    pub fuzzy: bool,
+    /// Include hidden and system files.
+    pub hidden: bool,
+    /// Default excluded folders the user turned off.
+    pub excludes_off: Vec<String>,
+    /// Folders the user added to "Never show results from", newest last.
+    pub excludes_added: Vec<String>,
+    /// "Start fresh" instead of "Where you left off".
+    pub start_fresh: bool,
+    pub keep_filter: KeepFilter,
+    /// Closing hides to the tray instead of quitting.
+    pub keep_tray: bool,
+    /// With "Open when your PC starts": start hidden in the tray.
+    pub start_tray: bool,
+    pub click_away: bool,
+    pub esc_clears_filters: bool,
+    pub auto_updates: bool,
 }
 
 pub const ZOOM_MIN: u32 = 70;
@@ -29,13 +89,28 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             hotkey: "Alt+Space".into(),
-            preview: true,
+            preview: PreviewMode::Always,
             rect: None,
             one_bar: true,
             zoom: 100,
             compact: true,
             striped: true,
             type_counts: true,
+            theme: Theme::Dark,
+            accent: "blue".into(),
+            show_size: true,
+            show_modified: true,
+            fuzzy: true,
+            hidden: false,
+            excludes_off: Vec::new(),
+            excludes_added: Vec::new(),
+            start_fresh: false,
+            keep_filter: KeepFilter::Minutes(60),
+            keep_tray: false,
+            start_tray: false,
+            click_away: false,
+            esc_clears_filters: true,
+            auto_updates: true,
         }
     }
 }
@@ -44,9 +119,23 @@ pub fn path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("QuickSearch").join("window.ini"))
 }
 
+fn list(v: &str) -> Vec<String> {
+    v.split('|').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect()
+}
+
 impl Settings {
     pub fn load() -> Settings {
         path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Settings::parse(&t)).unwrap_or_default()
+    }
+
+    /// The folders results are hidden from right now.
+    pub fn excludes(&self) -> Vec<String> {
+        EXCLUDE_DEFAULTS
+            .iter()
+            .map(|(f, _)| (*f).to_owned())
+            .filter(|f| !self.excludes_off.iter().any(|o| o.eq_ignore_ascii_case(f)))
+            .chain(self.excludes_added.iter().cloned())
+            .collect()
     }
 
     pub fn parse(text: &str) -> Settings {
@@ -56,10 +145,17 @@ impl Settings {
                 continue;
             };
             let v = v.trim();
+            let on = v != "0";
             match k.trim() {
                 // Ctrl+Alt+F was the old default, saved before the hotkey could be changed: move it to the new one.
                 "hotkey" if parse_hotkey(v).is_some() && !v.eq_ignore_ascii_case("Ctrl+Alt+F") => s.hotkey = v.to_owned(),
-                "preview" => s.preview = v != "0",
+                "preview" => {
+                    s.preview = match v {
+                        "0" | "off" => PreviewMode::Off,
+                        "space" => PreviewMode::Space,
+                        _ => PreviewMode::Always,
+                    }
+                }
                 "topbar" => s.one_bar = v != "title",
                 "zoom" => {
                     if let Ok(z) = v.parse::<u32>() {
@@ -67,8 +163,35 @@ impl Settings {
                     }
                 }
                 "rows" => s.compact = v != "comfortable",
-                "striped" => s.striped = v != "0",
-                "counts" => s.type_counts = v != "0",
+                "striped" => s.striped = on,
+                "counts" => s.type_counts = on,
+                "theme" => {
+                    s.theme = match v {
+                        "light" => Theme::Light,
+                        "system" => Theme::System,
+                        _ => Theme::Dark,
+                    }
+                }
+                "accent" if !v.is_empty() => s.accent = v.to_owned(),
+                "sizecol" => s.show_size = on,
+                "modcol" => s.show_modified = on,
+                "typos" => s.fuzzy = on,
+                "hidden" => s.hidden = on,
+                "exclude_off" => s.excludes_off = list(v),
+                "exclude" => s.excludes_added = list(v),
+                "open" => s.start_fresh = v == "fresh",
+                "keepfilter" => {
+                    s.keep_filter = match v {
+                        "off" => KeepFilter::Off,
+                        "always" => KeepFilter::Always,
+                        n => n.parse().map(|m: u32| KeepFilter::Minutes(m.max(1))).unwrap_or(s.keep_filter),
+                    }
+                }
+                "keeptray" => s.keep_tray = on,
+                "starttray" => s.start_tray = on,
+                "clickaway" => s.click_away = on,
+                "escfilters" => s.esc_clears_filters = on,
+                "updates" => s.auto_updates = on,
                 "rect" => {
                     let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if let [x, y, w, h] = n[..]
@@ -89,18 +212,57 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        let mut text = format!(
-            "hotkey={}\npreview={}\ntopbar={}\nzoom={}\nrows={}\nstriped={}\ncounts={}\n",
-            self.hotkey,
-            self.preview as u8,
-            if self.one_bar { "one" } else { "title" },
-            self.zoom,
-            if self.compact { "compact" } else { "comfortable" },
-            self.striped as u8,
-            self.type_counts as u8
+        let b = |x: bool| if x { "1" } else { "0" };
+        let mut text = String::new();
+        let mut kv = |k: &str, v: &str| {
+            text.push_str(k);
+            text.push('=');
+            text.push_str(v);
+            text.push('\n');
+        };
+        kv("hotkey", &self.hotkey);
+        kv(
+            "preview",
+            match self.preview {
+                PreviewMode::Off => "off",
+                PreviewMode::Space => "space",
+                PreviewMode::Always => "always",
+            },
         );
+        kv("topbar", if self.one_bar { "one" } else { "title" });
+        kv("zoom", &self.zoom.to_string());
+        kv("rows", if self.compact { "compact" } else { "comfortable" });
+        kv("striped", b(self.striped));
+        kv("counts", b(self.type_counts));
+        kv(
+            "theme",
+            match self.theme {
+                Theme::Dark => "dark",
+                Theme::Light => "light",
+                Theme::System => "system",
+            },
+        );
+        kv("accent", &self.accent);
+        kv("sizecol", b(self.show_size));
+        kv("modcol", b(self.show_modified));
+        kv("typos", b(self.fuzzy));
+        kv("hidden", b(self.hidden));
+        kv("exclude_off", &self.excludes_off.join("|"));
+        kv("exclude", &self.excludes_added.join("|"));
+        kv("open", if self.start_fresh { "fresh" } else { "last" });
+        let kf = match self.keep_filter {
+            KeepFilter::Off => "off".to_owned(),
+            KeepFilter::Always => "always".to_owned(),
+            KeepFilter::Minutes(m) => m.to_string(),
+        };
+        kv("keepfilter", &kf);
+        kv("keeptray", b(self.keep_tray));
+        kv("starttray", b(self.start_tray));
+        kv("clickaway", b(self.click_away));
+        kv("escfilters", b(self.esc_clears_filters));
+        kv("updates", b(self.auto_updates));
         if let Some((x, y, w, h)) = self.rect {
-            text.push_str(&format!("rect={x},{y},{w},{h}\n"));
+            kv("rect", &format!("{x},{y},{w},{h}"));
         }
         text
     }
@@ -184,8 +346,8 @@ mod run_key {
         ok
     }
 
-    /// Adds or removes `"<this exe>" --tray` in the Run key. Returns the new state.
-    pub fn set(on: bool) -> bool {
+    /// Adds (`"<this exe>"`, with `--tray` to start hidden) or removes the Run key value. Returns the new state.
+    pub fn set(on: bool, tray: bool) -> bool {
         let Some(h) = open(KEY_SET_VALUE) else {
             return enabled();
         };
@@ -193,7 +355,7 @@ mod run_key {
         unsafe {
             if on {
                 if let Ok(exe) = std::env::current_exe() {
-                    let cmd = wide(&format!("\"{}\" --tray", exe.display()));
+                    let cmd = wide(&if tray { format!("\"{}\" --tray", exe.display()) } else { format!("\"{}\"", exe.display()) });
                     let bytes = std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
                     let _ = RegSetValueExW(h, PCWSTR(v.as_ptr()), None, REG_SZ, Some(bytes));
                 }
@@ -231,7 +393,7 @@ mod tests {
             s,
             Settings {
                 hotkey: "Ctrl+Shift+F".into(),
-                preview: false,
+                preview: PreviewMode::Off,
                 rect: Some((10, 20, 800, 600)),
                 one_bar: false,
                 zoom: ZOOM_MAX,
@@ -239,9 +401,30 @@ mod tests {
             }
         );
         assert_eq!(Settings::parse("hotkey=Ctrl+Alt+F").hotkey, "Alt+Space"); // old default moves to the new one
-        let round = Settings { zoom: 120, compact: false, striped: false, ..Settings::default() };
+        let round = Settings {
+            zoom: 120,
+            compact: false,
+            striped: false,
+            theme: Theme::System,
+            accent: "#4fc3e8".into(),
+            preview: PreviewMode::Space,
+            excludes_off: vec![".git".into()],
+            excludes_added: vec![r"D:\Games".into(), "build".into()],
+            start_fresh: true,
+            keep_filter: KeepFilter::Minutes(90),
+            keep_tray: true,
+            ..Settings::default()
+        };
         assert_eq!(Settings::parse(&round.to_text()), round);
         assert_eq!(Settings::parse("rect=1,2,3,4").rect, None); // too small
         assert_eq!(Settings::parse(""), Settings::default());
+    }
+
+    #[test]
+    fn excludes_combine_defaults_and_added() {
+        let s = Settings { excludes_off: vec![".GIT".into()], excludes_added: vec!["build".into()], ..Settings::default() };
+        let e = s.excludes();
+        assert!(e.contains(&"node_modules".to_owned()) && e.contains(&"build".to_owned()));
+        assert!(!e.iter().any(|x| x == ".git"));
     }
 }

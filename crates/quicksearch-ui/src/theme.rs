@@ -14,42 +14,221 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-// Matte-black tonal layers (zero transparency)
-pub const BG_CANVAS: COLORREF = rgb(0x13, 0x14, 0x17); // #131417 recessed search, tracks, code well
-pub const BG_CHROME: COLORREF = rgb(0x17, 0x18, 0x1d); // #17181d titlebar, header, col header, footer
-pub const BG_PANEL: COLORREF = rgb(0x19, 0x1b, 0x21); // #191b21 preview pane, help drawer
-pub const BG_CARD: COLORREF = rgb(0x1e, 0x20, 0x25); // #1e2025 list surface, metadata card
-pub const BG_ELEV: COLORREF = rgb(0x27, 0x2a, 0x31); // #272a31 buttons, row hover, keycaps
-pub const BG_ACTIVE: COLORREF = rgb(0x32, 0x36, 0x40); // #323640 selected row, button hover
+/// Every colour the window draws with, for the current theme and accent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg_canvas: COLORREF,
+    pub bg_chrome: COLORREF,
+    pub bg_panel: COLORREF,
+    pub bg_card: COLORREF,
+    pub bg_elev: COLORREF,
+    pub bg_active: COLORREF,
+    pub bg_zebra: COLORREF,
+    pub divider: COLORREF,
+    pub input_border: COLORREF,
+    pub win_border: COLORREF,
+    pub accent: COLORREF,
+    pub accent_hover: COLORREF,
+    pub accent_fg: COLORREF,
+    pub accent_soft: COLORREF,
+    pub accent_text: COLORREF,
+    pub match_bg: COLORREF,
+    pub match_fg: COLORREF,
+    pub banner_bg: COLORREF,
+    pub banner_div: COLORREF,
+    pub text_primary: COLORREF,
+    pub text_secondary: COLORREF,
+    pub text_muted: COLORREF,
+    pub text_faint: COLORREF,
+    pub close_hover: COLORREF,
+}
 
-pub const DIVIDER: COLORREF = rgb(0x26, 0x29, 0x32); // #262932 subtle hairline divider
-pub const INPUT_BORDER: COLORREF = rgb(0x2a, 0x2d, 0x36); // #2a2d36 resting search input border
-pub const WIN_BORDER: COLORREF = rgb(0x2b, 0x2e, 0x38); // #2b2e38 outer window border
+/// The accent presets: (settings name, label, colour).
+pub const ACCENTS: [(&str, &str, COLORREF); 8] = [
+    ("blue", "Blue", rgb(0x5b, 0x9b, 0xf8)),
+    ("teal", "Teal", rgb(0x2b, 0xb3, 0xc0)),
+    ("green", "Green", rgb(0x2f, 0xbf, 0x8a)),
+    ("amber", "Amber", rgb(0xe8, 0xac, 0x2e)),
+    ("orange", "Orange", rgb(0xf2, 0x80, 0x4a)),
+    ("rose", "Rose", rgb(0xf0, 0x60, 0x7a)),
+    ("violet", "Violet", rgb(0x9b, 0x7e, 0xf8)),
+    ("grey", "Grey", rgb(0x8b, 0x93, 0xa5)),
+];
 
-// Solid opaque accents & badges
-pub const ACCENT: COLORREF = rgb(0x5b, 0x9b, 0xf8); // #5b9bf8 solid primary accent
-pub const ACCENT_HOVER: COLORREF = rgb(0x74, 0xab, 0xfa); // #74abfa
-pub const ACCENT_FG: COLORREF = rgb(0x0b, 0x12, 0x20); // #0b1220 high-contrast text on accent/gold
-pub const MATCH_BG: COLORREF = rgb(0x24, 0x3b, 0x5e); // #243b5e solid match highlight chip
-pub const MATCH_FG: COLORREF = rgb(0x93, 0xc5, 0xfd); // #93c5fd match highlight text
-pub const BANNER_BG: COLORREF = rgb(0x1d, 0x2d, 0x44); // #1d2d44 inline update banner
-pub const BANNER_DIV: COLORREF = rgb(0x2b, 0x44, 0x68); // #2b4468
+fn parts(c: COLORREF) -> (f32, f32, f32) {
+    ((c.0 & 0xff) as f32, ((c.0 >> 8) & 0xff) as f32, ((c.0 >> 16) & 0xff) as f32)
+}
 
-// High-legibility text
-pub const TEXT_PRIMARY: COLORREF = rgb(0xf0, 0xf1, 0xf5); // #f0f1f5
-pub const TEXT_SECONDARY: COLORREF = rgb(0xc8, 0xcb, 0xd6); // #c8cbd6
-pub const TEXT_MUTED: COLORREF = rgb(0x9e, 0xa3, 0xb2); // #9ea3b2
+/// `amount` of `a` over `b` (0.0 → b, 1.0 → a).
+pub fn mix(a: COLORREF, amount: f32, b: COLORREF) -> COLORREF {
+    let (ar, ag, ab) = parts(a);
+    let (br, bg, bb) = parts(b);
+    let m = |x: f32, y: f32| (y + (x - y) * amount).round().clamp(0.0, 255.0) as u8;
+    rgb(m(ar, br), m(ag, bg), m(ab, bb))
+}
 
-pub const BG_ZEBRA: COLORREF = rgb(0x1b, 0x1d, 0x22); // #1b1d22 every other row
-pub const TEXT_FAINT: COLORREF = rgb(0x6d, 0x72, 0x80); // #6d7280 counts, placeholders
-pub const ACCENT_SOFT: COLORREF = rgb(0x23, 0x32, 0x48); // accent 22% over the canvas: filter chips
-pub const ACCENT_TEXT: COLORREF = rgb(0x9d, 0xc3, 0xfb); // accent 60% toward white: text on ACCENT_SOFT
-pub const CLOSE_HOVER: COLORREF = rgb(0xc4, 0x2b, 0x1c); // Windows' red close button
+/// Dark text on light accents, white on dark ones.
+pub fn text_on(c: COLORREF) -> COLORREF {
+    let (r, g, b) = parts(c);
+    if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { rgb(0x0b, 0x0d, 0x12) } else { rgb(0xff, 0xff, 0xff) }
+}
 
-/// Makes this app's pop-up menus (filter menu, tray menu, Explorer's menu) dark. Uses
+impl Palette {
+    pub fn new(dark: bool, accent: COLORREF) -> Palette {
+        const WHITE: COLORREF = rgb(0xff, 0xff, 0xff);
+        const BLACK: COLORREF = rgb(0, 0, 0);
+        if dark {
+            let canvas = rgb(0x13, 0x14, 0x17);
+            let soft = mix(accent, 0.22, canvas);
+            let text = mix(accent, 0.60, WHITE);
+            Palette {
+                dark,
+                bg_canvas: canvas,
+                bg_chrome: rgb(0x17, 0x18, 0x1d),
+                bg_panel: rgb(0x19, 0x1b, 0x21),
+                bg_card: rgb(0x1e, 0x20, 0x25),
+                bg_elev: rgb(0x27, 0x2a, 0x31),
+                bg_active: rgb(0x32, 0x36, 0x40),
+                bg_zebra: rgb(0x1b, 0x1d, 0x22),
+                divider: rgb(0x26, 0x29, 0x32),
+                input_border: rgb(0x2a, 0x2d, 0x36),
+                win_border: rgb(0x2b, 0x2e, 0x38),
+                accent,
+                accent_hover: mix(accent, 0.85, WHITE),
+                accent_fg: text_on(accent),
+                accent_soft: soft,
+                accent_text: text,
+                match_bg: mix(accent, 0.30, canvas),
+                match_fg: text,
+                banner_bg: mix(accent, 0.14, canvas),
+                banner_div: mix(accent, 0.30, canvas),
+                text_primary: rgb(0xf0, 0xf1, 0xf5),
+                text_secondary: rgb(0xc8, 0xcb, 0xd6),
+                text_muted: rgb(0x9e, 0xa3, 0xb2),
+                text_faint: rgb(0x6d, 0x72, 0x80),
+                close_hover: rgb(0xc4, 0x2b, 0x1c),
+            }
+        } else {
+            let card = WHITE;
+            let text = mix(accent, 0.70, BLACK);
+            Palette {
+                dark,
+                bg_canvas: rgb(0xee, 0xf0, 0xf4),
+                bg_chrome: rgb(0xf7, 0xf8, 0xfa),
+                bg_panel: rgb(0xf3, 0xf4, 0xf7),
+                bg_card: card,
+                bg_elev: rgb(0xe6, 0xe8, 0xee),
+                bg_active: rgb(0xdd, 0xe3, 0xee),
+                bg_zebra: rgb(0xfa, 0xfb, 0xfc),
+                divider: rgb(0xe2, 0xe5, 0xeb),
+                input_border: rgb(0xd3, 0xd7, 0xdf),
+                win_border: rgb(0xd5, 0xd9, 0xe1),
+                accent,
+                accent_hover: mix(accent, 0.85, BLACK),
+                accent_fg: text_on(accent),
+                accent_soft: mix(accent, 0.18, card),
+                accent_text: text,
+                match_bg: mix(accent, 0.22, card),
+                match_fg: text,
+                banner_bg: mix(accent, 0.12, card),
+                banner_div: mix(accent, 0.30, card),
+                text_primary: rgb(0x15, 0x17, 0x1c),
+                text_secondary: rgb(0x3a, 0x3f, 0x4b),
+                text_muted: rgb(0x64, 0x6a, 0x78),
+                text_faint: rgb(0x92, 0x98, 0xa6),
+                close_hover: rgb(0xc4, 0x2b, 0x1c),
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PAL: std::cell::Cell<Palette> = std::cell::Cell::new(Palette::new(true, ACCENTS[0].2));
+}
+
+/// The current palette.
+pub fn p() -> Palette {
+    PAL.with(|c| c.get())
+}
+
+pub fn set_palette(pal: Palette) {
+    PAL.with(|c| c.set(pal));
+}
+
+/// Is Windows set to light mode for apps (for "Match Windows")?
+pub fn windows_uses_light() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut v: u32 = 0;
+    let mut n = 4u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut n),
+        )
+        .is_ok()
+            && v != 0
+    }
+}
+
+/// `#4fc3e8` → colour.
+pub fn parse_hex(s: &str) -> Option<COLORREF> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+pub fn to_hex(c: COLORREF) -> String {
+    let (r, g, b) = parts(c);
+    format!("#{:02x}{:02x}{:02x}", r as u8, g as u8, b as u8)
+}
+
+/// Hue 0–360, saturation and lightness 0–100 → colour.
+pub fn hsl(h: f32, s: f32, l: f32) -> COLORREF {
+    let (s, l) = (s / 100.0, l / 100.0);
+    let f = |n: f32| {
+        let k = (n + h / 30.0) % 12.0;
+        let c = l - s * l.min(1.0 - l) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        (c * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    rgb(f(0.0), f(8.0), f(4.0))
+}
+
+/// Colour → (hue, saturation, lightness), the inverse of [`hsl`].
+pub fn to_hsl(c: COLORREF) -> (f32, f32, f32) {
+    let (r, g, b) = parts(c);
+    let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if max == min {
+        return (0.0, 0.0, l * 100.0);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, s * 100.0, l * 100.0)
+}
+
+/// Makes this app's pop-up menus (filter menu, tray menu, Explorer's menu) dark or light. Uses
 /// uxtheme's unnamed `SetPreferredAppMode` (ordinal 135) and `FlushMenuThemes` (136), which
 /// Windows 10 1903+ has; on anything older this does nothing.
-pub fn use_dark_menus() {
+pub fn use_dark_menus(dark: bool) {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{PCSTR, w};
     unsafe {
@@ -58,7 +237,7 @@ pub fn use_dark_menus() {
         };
         if let Some(f) = GetProcAddress(m, PCSTR(135 as *const u8)) {
             let set: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-            set(2); // ForceDark
+            set(if dark { 2 } else { 3 }); // ForceDark / ForceLight
         }
         if let Some(f) = GetProcAddress(m, PCSTR(136 as *const u8)) {
             let flush: extern "system" fn() = std::mem::transmute(f);
@@ -67,27 +246,28 @@ pub fn use_dark_menus() {
     }
 }
 
-/// Enables Windows 10/11 dark titlebar and sets exact matte-black Win11 caption/border colors.
+/// Sets the title bar (dark or light) and its caption and border colours from the palette.
 pub unsafe fn apply_dark_titlebar(hwnd: HWND) {
     unsafe {
-        let dark: i32 = 1;
+        let pal = p();
+        let dark: i32 = pal.dark as i32;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &dark as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        let caption = BG_CHROME.0;
+        let caption = pal.bg_chrome.0;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,
             &caption as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
         );
-        let text = TEXT_PRIMARY.0;
+        let text = pal.text_primary.0;
         let _ =
             DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text as *const _ as *const std::ffi::c_void, std::mem::size_of::<u32>() as u32);
-        let border = WIN_BORDER.0;
+        let border = pal.win_border.0;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -122,7 +302,7 @@ pub unsafe fn fill_round_rect(hdc: HDC, rc: &RECT, radius: i32, fill: COLORREF, 
 /// Extracts plain search words from a query string for filename highlighting
 /// (skips filter prefixes like `ext:`, `file:`, `dm:`, negations `!word`, and wildcards).
 pub fn extract_match_terms(query: &str) -> Vec<String> {
-    const FILTERS: [&str; 10] = ["ext", "file", "files", "folder", "folders", "regex", "size", "dm", "dc", ""];
+    const FILTERS: [&str; 11] = ["ext", "file", "files", "folder", "folders", "regex", "size", "dm", "dc", "hidden", ""];
     let mut terms = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -198,7 +378,7 @@ pub fn find_highlight_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)>
     merged
 }
 
-/// Draws `text` vertically centered inside `rc`, painting solid `MATCH_BG` chips behind matched
+/// Draws `text` vertically centered inside `rc`, painting match-coloured chips behind matched
 /// substrings. Returns the right-most x pixel drawn (for placing a `Pinned` badge right after).
 pub unsafe fn draw_highlighted_text(
     hdc: HDC,
@@ -259,8 +439,8 @@ pub unsafe fn draw_highlighted_text(
                     right: (draw_rc.right + 1).min(rc.right),
                     bottom: rc.bottom - 1,
                 };
-                fill_round_rect(hdc, &chip, 4, MATCH_BG, None);
-                SetTextColor(hdc, MATCH_FG);
+                fill_round_rect(hdc, &chip, 4, p().match_bg, None);
+                SetTextColor(hdc, p().match_fg);
             } else {
                 SetTextColor(hdc, normal_color);
             }

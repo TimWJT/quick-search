@@ -43,6 +43,8 @@ pub struct Query {
     pub(crate) ext_in: Option<Vec<Vec<u8>>>,
     pub(crate) ext_out: Vec<Vec<u8>>,
     pub(crate) kind: Kind,
+    /// `hidden:` → only hidden or system entries; `!hidden:` → none of them; `None` = both.
+    pub(crate) hidden: Option<bool>,
     /// ASCII-lowercased first plain word, for relevance ranking.
     pub(crate) rank: Option<Vec<u8>>,
     /// `size:`, `dm:`, `dc:`. Parsed now, evaluated once M4 fills the columns.
@@ -420,6 +422,7 @@ impl Query {
             ext_in: None,
             ext_out: Vec::new(),
             kind: Kind::Any,
+            hidden: None,
             rank: None,
             meta: Vec::new(),
             regexes: 0,
@@ -465,6 +468,10 @@ impl Query {
                             }
                             fuzzy_words.push_str(&value.to_lowercase());
                         }
+                        continue;
+                    }
+                    "hidden" if value.is_empty() => {
+                        q.hidden = Some(!negate);
                         continue;
                     }
                     "regex" => {
@@ -540,6 +547,14 @@ mod tests {
 
     fn p(s: &str) -> Query {
         Query::parse(s, QueryOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn hidden_filter() {
+        assert_eq!(p("notes").hidden, None);
+        assert_eq!(p("notes hidden:").hidden, Some(true));
+        assert_eq!(p("notes !hidden:").hidden, Some(false));
+        assert_eq!(p("!hidden:").terms.len(), 0);
     }
 
     #[test]

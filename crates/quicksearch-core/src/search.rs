@@ -547,11 +547,17 @@ impl Index {
         caches: &mut Caches,
         skip_words: bool,
     ) -> Option<u8> {
-        let dir = self.flags[e as usize] & F_DIR != 0;
+        let flags = self.flags[e as usize];
+        let dir = flags & F_DIR != 0;
         match q.kind {
             Kind::Files if dir => return None,
             Kind::Folders if !dir => return None,
             _ => {}
+        }
+        if let Some(want) = q.hidden
+            && (flags & (F_HIDDEN | F_SYSTEM) != 0) != want
+        {
+            return None;
         }
         for f in meta {
             let ok = match f.kind {
