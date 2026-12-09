@@ -19,6 +19,8 @@ mod settings;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod sound;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod ui;

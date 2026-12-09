@@ -53,6 +53,8 @@ pub(super) enum Key {
     MouseReveal,
     MouseMenu,
     MouseCopy,
+    Sound,
+    SoundHover,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -73,6 +75,8 @@ pub(super) enum Act {
     ExRemove(String),
     ExAddBack(String),
     CheckNow,
+    /// Press or drag on the volume slider.
+    Volume,
     /// Open the key editor for a shortcut (`settings::ACTIONS` index, or [`GLOBAL`]).
     KeyOpen(usize),
     KeyReset(usize),
@@ -136,6 +140,8 @@ enum Draw {
     ButtonOff(String),
     /// Where the key editor shows the keys pressed: (listening).
     CaptureBox(bool),
+    /// A slider, filled to this fraction.
+    Slider(f32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -760,12 +766,19 @@ const SHORTCUT_GROUPS: [(&str, &[KRow]); 5] = [
             KRow::Fixed("Next / previous result", "Ctrl+Tab / Ctrl+Shift+Tab"),
             KRow::Edit("focus"),
             KRow::Fixed("Go to filter 1–9", "Alt+1…9"),
+            KRow::Fixed("Past searches", "↑ ↓ in empty box"),
             KRow::Edit("preview"),
         ],
     ),
     (
         "Window",
-        &[KRow::Fixed("Clear search, then hide", "Esc"), KRow::Fixed("Bigger / smaller", "Ctrl+plus / Ctrl+minus"), KRow::Edit("settings")],
+        &[
+            KRow::Fixed("Clear search, then hide", "Esc"),
+            KRow::Fixed("Undo", "Ctrl+Z"),
+            KRow::Fixed("Redo", "Ctrl+Y / Ctrl+Shift+Z"),
+            KRow::Fixed("Bigger / smaller", "Ctrl+plus / Ctrl+minus"),
+            KRow::Edit("settings"),
+        ],
     ),
     (
         "Mouse",
@@ -839,6 +852,12 @@ fn key_problem(s: &Settings, ed: &KeyEdit) -> Option<String> {
     None
 }
 
+/// Is one of Settings' text boxes focused (Ctrl+Z there undoes its typing)?
+pub(super) fn typing() -> bool {
+    let f = unsafe { GetFocus() };
+    with(|a| [a.sheet.ex_edit, a.sheet.hex_edit, a.sheet.min_edit].contains(&f)).unwrap_or(false)
+}
+
 /// Is a shortcut being recorded (keys go to the editor, not to Quick Search)?
 pub(super) fn recording() -> bool {
     with(|a| a.sheet.open && a.sheet.key_edit.is_some()).unwrap_or(false)
@@ -856,6 +875,7 @@ fn end_edit(main: HWND) {
 
 /// A key pressed while the editor listens.
 fn record_key(vk: u16) {
+    sfx(Sfx::Tick);
     let held = [
         (VK_CONTROL, settings::MOD_CONTROL),
         (VK_SHIFT, settings::MOD_SHIFT),
@@ -1214,6 +1234,22 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             b.row("Hide when I click away", None, Ctl::Switch(Key::ClickAway, s.click_away));
             b.row("Esc clears filters too", None, Ctl::Switch(Key::EscFilters, s.esc_clears_filters));
             b.card_end();
+            b.heading("Sounds", true);
+            b.card_begin();
+            b.row("Sounds", None, Ctl::Switch(Key::Sound, s.sound));
+            if s.sound {
+                let top = b.row_top();
+                let h = b.px(48);
+                let l = RECT { left: b.x0 + b.px(14), top, right: b.x0 + b.px(200), bottom: top + h };
+                b.push(l, Draw::Text("Volume".into(), Font::Label, p.text_primary, DT_LEFT | DT_VCENTER), None);
+                let right = b.x1 - b.px(14);
+                let cy = top + h / 2;
+                let sr = RECT { left: right - b.px(220), top: cy - b.px(11), right, bottom: cy + b.px(11) };
+                b.push(sr, Draw::Slider((s.volume.clamp(10, 100) - 10) as f32 / 90.0), Some(Act::Volume));
+                b.y = top + h;
+                b.row("Sound when hovering", None, Ctl::Switch(Key::SoundHover, s.sound_hover));
+            }
+            b.card_end();
         }
         Page::About => {
             b.title("About & updates");
@@ -1456,6 +1492,17 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
                     let k = RECT { left: x - d / 2, top: cy - d / 2, right: x + d / 2, bottom: cy + d / 2 };
                     theme::fill_round_rect(mem, &k, d, p.text_primary, None);
                 }
+                Draw::Slider(t) => {
+                    let cy = (r.top + r.bottom) / 2;
+                    let track = RECT { left: r.left, top: cy - px(dpi, 3), right: r.right, bottom: cy + px(dpi, 3) };
+                    theme::fill_round_rect(mem, &track, px(dpi, 6), p.bg_elev, None);
+                    let x = r.left + ((r.right - r.left) as f32 * t.clamp(0.0, 1.0)) as i32;
+                    let fill = RECT { left: r.left, top: track.top, right: x, bottom: track.bottom };
+                    theme::fill_round_rect(mem, &fill, px(dpi, 6), p.accent, None);
+                    let d = px(dpi, 16);
+                    let k = RECT { left: x - d / 2, top: cy - d / 2, right: x + d / 2, bottom: cy + d / 2 };
+                    theme::fill_round_rect(mem, &k, d, if hov { p.accent_text } else { p.text_primary }, None);
+                }
                 Draw::Button(t, accent) => {
                     let (bg, fg) = if *accent {
                         (if hov { p.accent_hover } else { p.accent }, p.accent_fg)
@@ -1645,6 +1692,15 @@ fn set_custom(main: HWND, hsl: (f32, f32, f32), sync_hex: bool) {
 /// Mouse at `pt` while pressing or dragging on the colour wheel or the brightness bar.
 fn drag_to(main: HWND, act: &Act, pt: POINT) {
     let Some(r) = rect_of(act) else { return };
+    if *act == Act::Volume {
+        let t = ((pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32).clamp(0.0, 1.0);
+        let v = 10 + (t * 90.0).round() as u32;
+        if with(|a| a.settings.volume != v).unwrap_or(false) {
+            change(main, |s| s.volume = v);
+            sfx(Sfx::Tick);
+        }
+        return;
+    }
     let Some(mut hsl) = with(|a| a.sheet.hsl) else { return };
     match act {
         Act::Wheel => {
@@ -1727,7 +1783,23 @@ fn edit_text(h: HWND) -> String {
     super::search_text(h)
 }
 
-fn act(main: HWND, act: Act, pt: POINT) {
+fn act(main: HWND, a: Act, pt: POINT) {
+    let sound = match &a {
+        Act::Page(_) | Act::Seg(..) => Some(Sfx::Tab),
+        Act::Toggle(_) | Act::KeySave | Act::TypesSave | Act::ExAdd | Act::ExAddBack(_) | Act::ColorDone | Act::Accent(_) => {
+            Some(Sfx::Bind)
+        }
+        Act::ExRemove(_) | Act::KeyReset(_) | Act::TypesReset => Some(Sfx::Del),
+        Act::Wheel | Act::Bright | Act::Volume | Act::TypeDrag(_) => None,
+        _ => Some(Sfx::Click),
+    };
+    act_now(main, a, pt);
+    if let Some(s) = sound {
+        sfx(s);
+    }
+}
+
+fn act_now(main: HWND, act: Act, pt: POINT) {
     match act {
         Act::Back => set_open(main, false),
         Act::Page(pg) => {
@@ -1773,6 +1845,8 @@ fn act(main: HWND, act: Act, pt: POINT) {
                 Key::MouseReveal => s.mouse_reveal = !s.mouse_reveal,
                 Key::MouseMenu => s.mouse_menu = !s.mouse_menu,
                 Key::MouseCopy => s.mouse_copy = !s.mouse_copy,
+                Key::Sound => s.sound = !s.sound,
+                Key::SoundHover => s.sound_hover = !s.sound_hover,
                 _ => {}
             });
             if key == Key::StartTray && settings::autostart_enabled() {
@@ -1793,7 +1867,7 @@ fn act(main: HWND, act: Act, pt: POINT) {
             sync_boxes();
             redraw();
         }
-        Act::Wheel | Act::Bright => {
+        Act::Wheel | Act::Bright | Act::Volume => {
             drag_to(main, &act, pt);
             with(|a| a.sheet.dragging = Some(act));
             if let Some(h) = with(|a| a.sheet.hwnd) {
@@ -2059,10 +2133,13 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let next = hit(pt);
                 let changed = with(|a| {
                     let c = a.sheet.hover != next;
-                    a.sheet.hover = next;
+                    a.sheet.hover = next.clone();
                     c
                 })
                 .unwrap_or(false);
+                if changed && next.is_some() {
+                    sfx(Sfx::Hover);
+                }
                 if changed {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2103,7 +2180,7 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let pt = pt_from_lp(lp);
                 let _ = SetFocus(Some(hwnd));
                 match hit(pt) {
-                    Some(a @ (Act::Wheel | Act::Bright)) => act(main, a, pt),
+                    Some(a @ (Act::Wheel | Act::Bright | Act::Volume)) => act(main, a, pt),
                     Some(Act::TypeDrag(i)) => {
                         with(|a| {
                             a.sheet.dragging = Some(Act::TypeDrag(i));
@@ -2127,6 +2204,9 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_LBUTTONUP => {
                 if let Some(d) = with(|a| a.sheet.dragging.take()).flatten() {
                     let _ = ReleaseCapture();
+                    if d == Act::Volume {
+                        sfx(Sfx::Bind);
+                    }
                     if let Act::TypeDrag(from) = d {
                         with(|a| {
                             if let Some(to) = a.sheet.drop_at.take() {
@@ -2144,7 +2224,7 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 let pt = pt_from_lp(lp);
                 if let Some(a) = hit(pt)
-                    && !matches!(a, Act::Wheel | Act::Bright | Act::TypeDrag(_))
+                    && !matches!(a, Act::Wheel | Act::Bright | Act::Volume | Act::TypeDrag(_))
                 {
                     act(main, a, pt);
                 }

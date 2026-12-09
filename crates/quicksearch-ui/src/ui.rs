@@ -46,6 +46,7 @@ use crate::fmt::{self, wide};
 use crate::preview::{Preview, PreviewWorker};
 use crate::settings::{self, KeepFilter, PreviewMode, Settings};
 use crate::shell::{self, Picked};
+use crate::sound::{self, Sfx};
 use crate::theme;
 use crate::updater::{self, Version};
 use crate::worker::{self, Batch, Job, Worker};
@@ -275,6 +276,14 @@ struct App {
     hidden_at: Option<std::time::Instant>,
     /// The Settings screen.
     sheet: sheet::Sheet,
+    /// Undo / redo of the search, the filters and the settings.
+    hist: Hist,
+    /// Searches you opened something from or cleared with Esc, oldest first.
+    past: Vec<String>,
+    /// Where ↑ / ↓ in the empty search box are in `past` (`None`: not browsing it).
+    past_idx: Option<usize>,
+    /// The search box is being filled from `past` (its change isn't typing).
+    past_filling: bool,
     /// Result count per `Filter::ROW` entry for the current search (empty: not counted).
     counts: Vec<Option<u64>>,
     banner_dismissed: bool,
@@ -597,6 +606,10 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             pv_open: true,
             hidden_at: None,
             sheet,
+            hist: Hist::default(),
+            past: load_past(),
+            past_idx: None,
+            past_filling: false,
             banner_dismissed: false,
             edit_focused: false,
             toast: None,
@@ -1066,6 +1079,199 @@ fn show(hwnd: HWND) {
     send(edit, EM_SETSEL, 0, -1);
 }
 
+// ---- Undo / redo -------------------------------------------------------------------------
+
+/// What undo puts back: the search, its filters and the settings.
+#[derive(Clone, PartialEq)]
+struct Snap {
+    settings: Settings,
+    text: String,
+    filter: Filter,
+    date: Option<usize>,
+    size: Option<usize>,
+}
+
+#[derive(Default)]
+struct Hist {
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    cur: Option<Snap>,
+    at: Option<std::time::Instant>,
+}
+
+/// Changes closer together than this are one undo step (typing, dragging a slider).
+const UNDO_MERGE_MS: u128 = 700;
+
+fn snap(a: &App) -> Snap {
+    Snap {
+        settings: Settings { rect: None, ..a.settings.clone() },
+        text: search_text(a.edit),
+        filter: a.filter,
+        date: a.date_filter,
+        size: a.size_filter,
+    }
+}
+
+/// Notes the current state after a change, for undo.
+fn track() {
+    with(|a| {
+        let now = snap(a);
+        let h = &mut a.hist;
+        let Some(cur) = h.cur.take() else {
+            h.cur = Some(now);
+            return;
+        };
+        if now == cur {
+            h.cur = Some(cur);
+            return;
+        }
+        if h.at.is_none_or(|t| t.elapsed().as_millis() > UNDO_MERGE_MS) || h.undo.is_empty() {
+            h.undo.push(cur);
+            if h.undo.len() > 200 {
+                h.undo.remove(0);
+            }
+        }
+        h.at = Some(std::time::Instant::now());
+        h.cur = Some(now);
+        h.redo.clear();
+    });
+}
+
+/// Ctrl+Z / Ctrl+Y: puts back the search, filters and settings from before the last change.
+fn undo_redo(hwnd: HWND, redo: bool) {
+    let Some(step) = with(|a| {
+        let h = &mut a.hist;
+        let from = if redo { &mut h.redo } else { &mut h.undo };
+        let target = from.pop()?;
+        let cur = h.cur.take().unwrap_or_else(|| target.clone());
+        if redo {
+            h.undo.push(cur.clone())
+        } else {
+            h.redo.push(cur.clone())
+        }
+        Some((cur, target))
+    })
+    .flatten() else {
+        flash_status(if redo { "Nothing to redo" } else { "Nothing to undo" });
+        return;
+    };
+    let (before, target) = step;
+    let Some((old, edit)) = with(|a| {
+        let rect = a.settings.rect;
+        let old = std::mem::replace(&mut a.settings, Settings { rect, ..target.settings.clone() });
+        if a.settings != old {
+            a.settings_mtime = a.settings.save();
+        }
+        a.filter = target.filter;
+        a.date_filter = target.date;
+        a.size_filter = target.size;
+        a.past_filling = true;
+        (old, a.edit)
+    }) else {
+        return;
+    };
+    let w = wide(&target.text);
+    unsafe {
+        let _ = SetWindowTextW(edit, PCWSTR(w.as_ptr()));
+        let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
+    }
+    send(edit, EM_SETSEL, target.text.len(), target.text.len() as isize);
+    with(|a| a.past_filling = false);
+    settings_changed(hwnd, &old);
+    layout(hwnd);
+    start_search(hwnd);
+    with(|a| {
+        a.hist.cur = Some(target.clone());
+        a.hist.at = None;
+    });
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    sheet::redraw();
+    sfx(Sfx::Undo);
+    let search = before.text != target.text || before.filter != target.filter || before.date != target.date || before.size != target.size;
+    flash_status(&format!("{} {} change", if redo { "Redid" } else { "Undid" }, if search { "search" } else { "setting" }));
+}
+
+// ---- Past searches ----------------------------------------------------------------------
+
+fn past_path() -> Option<PathBuf> {
+    settings::path().map(|p| p.with_file_name("searches.txt"))
+}
+
+fn load_past() -> Vec<String> {
+    past_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Keeps the search in the box for ↑ in an empty box (the last 30, newest last).
+fn remember_search() {
+    let Some(text) = with(|a| search_text(a.edit)) else { return };
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    let Some(list) = with(|a| {
+        a.past.retain(|p| *p != text);
+        a.past.push(text);
+        let n = a.past.len();
+        if n > 30 {
+            a.past.drain(..n - 30);
+        }
+        a.past_idx = None;
+        a.past.clone()
+    }) else {
+        return;
+    };
+    if let Some(p) = past_path() {
+        let _ = std::fs::write(p, list.join("\n") + "\n");
+    }
+}
+
+/// ↑ / ↓ in the search box: walks through past searches when the box is empty (or already
+/// showing one). Returns false when the key isn't for that.
+fn step_past(edit: HWND, up: bool) -> bool {
+    let Some(text) = with(|a| {
+        let empty = search_text(a.edit).is_empty();
+        if a.past.is_empty() || (a.past_idx.is_none() && !(empty && up)) {
+            return None;
+        }
+        let n = a.past.len() as isize;
+        let i = a.past_idx.map(|i| i as isize).unwrap_or(n) + if up { -1 } else { 1 };
+        let i = i.max(0);
+        a.past_filling = true;
+        if i >= n {
+            a.past_idx = None;
+            Some(String::new())
+        } else {
+            a.past_idx = Some(i as usize);
+            Some(a.past[i as usize].clone())
+        }
+    })
+    .flatten() else {
+        return false;
+    };
+    let w = wide(&text);
+    unsafe {
+        let _ = SetWindowTextW(edit, PCWSTR(w.as_ptr()));
+    }
+    send(edit, EM_SETSEL, text.len(), text.len() as isize);
+    with(|a| a.past_filling = false);
+    sfx(Sfx::Tick);
+    true
+}
+
+/// Plays a sound if Sounds is on (and for hovering, if that is on too).
+fn sfx(s: Sfx) {
+    if let Some((on, vol)) = with(|a| (a.settings.sound && (s != Sfx::Hover || a.settings.sound_hover), a.settings.volume))
+        && on
+    {
+        sound::play(s, vol);
+    }
+}
+
 /// "Start fresh": an empty search box and no filters, except the type filter while
 /// "Keep the last type filter" still holds.
 fn start_fresh_if_set(hwnd: HWND) {
@@ -1532,6 +1738,11 @@ fn hit_test_chrome(pt: POINT) -> Option<Hit> {
 }
 
 fn handle_chrome_click(hwnd: HWND, hit: Hit) {
+    sfx(match hit {
+        Hit::Type(_) => Sfx::Tab,
+        Hit::Clear | Hit::Chip(_) | Hit::ClearAll => Sfx::Del,
+        _ => Sfx::Click,
+    });
     match hit {
         Hit::Clear => {
             if let Some(edit) = with(|a| a.edit) {
@@ -1744,6 +1955,7 @@ fn settings_changed(hwnd: HWND, old: &Settings) {
     if old.preview != new.preview {
         request_preview();
     }
+    track();
     if old.types != new.types {
         with(|a| {
             if !type_row(&a.settings).contains(&a.filter) {
@@ -2156,6 +2368,7 @@ fn hide_clause(s: &Settings) -> String {
 /// Starts a search for what's in the box and the filters (or the recent list if all are empty).
 fn start_search(hwnd: HWND) {
     let Some(edit) = with(|a| a.edit) else { return };
+    track();
     let raw_text = search_text(edit);
     with(|a| {
         a.generation += 1;
@@ -2421,6 +2634,10 @@ fn open_selected(in_folder: bool) {
         }
     }
     let paths = paths_of(&selected_rows(true));
+    if !paths.is_empty() {
+        remember_search();
+        sfx(Sfx::Bind);
+    }
     let mut any = false;
     for p in paths.iter().take(10) {
         let ok = if in_folder { shell::show_in_folder(p) } else { shell::open(hwnd, p) };
@@ -2502,6 +2719,8 @@ fn open_row(index: usize) {
     let Some((hwnd, path)) = with(|a| a.rows.get(index).map(|r| (a.hwnd, r.path.clone()))).flatten() else {
         return;
     };
+    remember_search();
+    sfx(Sfx::Bind);
     if shell::open(hwnd, &path) {
         with(|a| a.worker.send(Job::Opened(path)));
         hide(hwnd);
@@ -2516,6 +2735,8 @@ fn handle_escape(hwnd: HWND) {
         return;
     };
     if !search_text(edit).is_empty() {
+        remember_search();
+        sfx(Sfx::Del);
         unsafe {
             let _ = SetWindowTextW(edit, PCWSTR::null());
             let _ = SetFocus(Some(edit));
@@ -2887,6 +3108,10 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
             open_settings(hwnd);
             return true;
         }
+        if ctrl && !alt && matches!(vk as u8, b'Z' | b'Y') && !sheet::typing() {
+            undo_redo(hwnd, vk == b'Y' as u16 || shift);
+            return true;
+        }
         if ctrl && !alt && matches!(vk, 0xBB | 0x6B | 0xBD | 0x6D) {
             zoom(hwnd, if matches!(vk, 0xBB | 0x6B) { 1 } else { -1 });
             return true;
@@ -2906,6 +3131,11 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
             run_action(hwnd, id);
             return true;
         }
+    }
+    // Undo / redo: Ctrl+Z, Ctrl+Y (or Ctrl+Shift+Z)
+    if ctrl && !alt && matches!(vk as u8, b'Z' | b'Y') {
+        undo_redo(hwnd, vk == b'Y' as u16 || shift);
+        return true;
     }
     // Go to search box: also Alt+D, Ctrl+F, Ctrl+K and F4, like a browser
     if (alt && !ctrl && vk == b'D' as u16)
@@ -3030,6 +3260,7 @@ fn run_action(hwnd: HWND, id: &str) {
 
 /// Moves the selection `by` rows, wrapping at either end, and focuses the list.
 fn step_selection(by: isize) {
+    sfx(Sfx::Tick);
     let Some((list, n)) = with(|a| (a.list, a.rows.len())) else { return };
     if n == 0 {
         return;
@@ -3088,7 +3319,11 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
             WM_KEYDOWN => {
                 let vk = wp.0 as u16;
                 let ctrl = key_down(VK_CONTROL);
+                if (vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !key_down(VK_MENU) && step_past(h, vk == VK_UP.0) {
+                    return LRESULT(0);
+                }
                 if vk == VK_DOWN.0 || vk == VK_NEXT.0 {
+                    sfx(Sfx::Tick);
                     focus_list(0);
                     return LRESULT(0);
                 }
@@ -3162,6 +3397,9 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                     p
                 })
                 .flatten();
+                if prev != next && next.is_some() {
+                    sfx(Sfx::Hover);
+                }
                 if prev != next {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3188,6 +3426,9 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                         handle_escape(hwnd);
                     }
                     return LRESULT(0);
+                }
+                if matches!(vk, 0x21..=0x28) {
+                    sfx(Sfx::Tick);
                 }
                 if vk == VK_RETURN.0 || vk == 0x20 {
                     return LRESULT(0); // not the list's own select-on-Space
@@ -3327,6 +3568,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     c
                 })
                 .unwrap_or(false);
+                if changed && next.is_some() {
+                    sfx(Sfx::Hover);
+                }
                 if changed {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3400,6 +3644,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let code = hiword(wp.0);
                 if id == ID_EDIT && code == EN_CHANGE {
                     with(|a| {
+                        if !a.past_filling {
+                            a.past_idx = None;
+                        }
                         a.search_due = true;
                         a.open_pending = None;
                     });

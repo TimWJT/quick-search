@@ -148,6 +148,10 @@ pub struct Settings {
     pub mouse_copy: bool,
     /// The type filter row: (id from [`TYPES`], shown), in order.
     pub types: Vec<(String, bool)>,
+    pub sound: bool,
+    /// 10–100.
+    pub volume: u32,
+    pub sound_hover: bool,
 }
 
 pub const ZOOM_MIN: u32 = 70;
@@ -185,6 +189,9 @@ impl Default for Settings {
             mouse_menu: true,
             mouse_copy: true,
             types: default_types(),
+            sound: true,
+            volume: 60,
+            sound_hover: true,
         }
     }
 }
@@ -271,6 +278,13 @@ impl Settings {
                 "mousemenu" => s.mouse_menu = on,
                 "mousecopy" => s.mouse_copy = on,
                 "types" => s.types = parse_types(v),
+                "sound" => s.sound = on,
+                "volume" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.volume = n.clamp(10, 100);
+                    }
+                }
+                "soundhover" => s.sound_hover = on,
                 k if k.starts_with("key.") => {
                     if let Some(i) = ACTIONS.iter().position(|(id, _, _)| *id == &k[4..])
                         && let Some(c) = parse_combo(v)
@@ -353,6 +367,9 @@ impl Settings {
         kv("mousecopy", b(self.mouse_copy));
         let types: Vec<String> = self.types.iter().map(|(id, on)| if *on { id.clone() } else { format!("-{id}") }).collect();
         kv("types", &types.join(","));
+        kv("sound", b(self.sound));
+        kv("volume", &self.volume.to_string());
+        kv("soundhover", b(self.sound_hover));
         for (i, (id, _, d)) in ACTIONS.iter().enumerate() {
             if let Some(k) = self.keys.get(i)
                 && k != d
@@ -583,6 +600,8 @@ mod tests {
             keep_filter: KeepFilter::Minutes(90),
             keep_tray: true,
             mouse_copy: false,
+            sound: false,
+            volume: 35,
             types: parse_types("all,-image,code,audio"),
             ..Settings::default()
         };

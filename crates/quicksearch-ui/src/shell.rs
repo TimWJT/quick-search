@@ -10,8 +10,8 @@ use windows::Win32::System::Ole::{CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, D
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW,
-    ILFree, IShellFolder, SHBindToParent, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHOP_FILEPATH, SHObjectProperties, SHOpenFolderAndSelectItems,
-    ShellExecuteW,
+    ILFree, IShellFolder, SHBindToParent, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHOP_FILEPATH, SHObjectProperties,
+    SHOpenFolderAndSelectItems, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
