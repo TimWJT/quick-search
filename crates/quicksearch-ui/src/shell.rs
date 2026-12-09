@@ -9,8 +9,8 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::{CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree,
-    IShellFolder, SHBindToParent, SHCreateDataObject, SHDoDragDrop, SHOP_FILEPATH, SHObjectProperties, SHOpenFolderAndSelectItems,
+    BHID_DataObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW,
+    ILFree, IShellFolder, SHBindToParent, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHOP_FILEPATH, SHObjectProperties, SHOpenFolderAndSelectItems,
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -133,10 +133,15 @@ pub fn drag(hwnd: HWND, paths: &[&[u8]]) {
     if pidls.0.is_empty() {
         return;
     }
-    // Absolute ids relative to the desktop (no parent folder): any mix of folders works.
+    // Built through a shell item array, so any mix of folders works and the data carries real
+    // files (CF_HDROP). SHCreateDataObject with no parent folder gave no files, so Explorer and
+    // the desktop refused every drop.
     let ids: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|&p| p as *const _).collect();
     unsafe {
-        let Ok(data) = SHCreateDataObject::<_, IDataObject>(None, Some(&ids), None) else {
+        let Ok(items) = SHCreateShellItemArrayFromIDLists(&ids) else {
+            return;
+        };
+        let Ok(data) = items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else {
             return;
         };
         let effects: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
