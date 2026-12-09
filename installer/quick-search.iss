@@ -109,23 +109,6 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall: Boolean;
-var
-  Code, Waited: Integer;
-  AppExe: String;
-begin
-  Result := True;
-  AppExe := ExpandConstant('{app}\quicksearch.exe');
-  if FileExists(AppExe) then
-    Exec(AppExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Waited := 0;
-  while CheckForMutexes(WindowMutex) and (Waited < 10000) do
-  begin
-    Sleep(250);
-    Waited := Waited + 250;
-  end;
-end;
-
 procedure EnvAddPath(Path: String);
 var
   Paths: String;
@@ -168,8 +151,23 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code, Waited: Integer;
+  AppExe: String;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+  begin
+    AppExe := ExpandConstant('{app}\quicksearch.exe');
+    if FileExists(AppExe) then
+      Exec(AppExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Waited := 0;
+    while CheckForMutexes(WindowMutex) and (Waited < 10000) do
+    begin
+      Sleep(250);
+      Waited := Waited + 250;
+    end;
+  end
+  else if CurUninstallStep = usPostUninstall then
   begin
     EnvRemovePath(ExpandConstant('{app}'));
     RegDeleteValue(HKCU, RunKey, 'QuickSearch');

@@ -19,6 +19,8 @@ mod settings;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod updater;

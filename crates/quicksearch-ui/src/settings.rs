@@ -52,8 +52,12 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) {
-        let Some(p) = path() else { return };
+    pub fn mtime() -> Option<std::time::SystemTime> {
+        path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
+    }
+
+    pub fn save(&self) -> Option<std::time::SystemTime> {
+        let p = path()?;
         let mut text = format!("hotkey={}\npreview={}\n", self.hotkey, self.preview as u8);
         if let Some((x, y, w, h)) = self.rect {
             text.push_str(&format!("rect={x},{y},{w},{h}\n"));
@@ -63,8 +67,9 @@ impl Settings {
         }
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(tmp, p);
+            let _ = std::fs::rename(tmp, &p);
         }
+        std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
     }
 }
 
