@@ -40,6 +40,64 @@ pub const EXCLUDE_DEFAULTS: [(&str, &str); 9] = [
     ("INetCache", "Browser cache"),
 ];
 
+/// Shortcuts that can be changed: (id in window.ini, what it does, default).
+pub const ACTIONS: [(&str, &str, &str); 10] = [
+    ("open", "Open", "Enter"),
+    ("reveal", "Show in folder", "Ctrl+Enter"),
+    ("term", "Open terminal here", "Ctrl+Shift+T"),
+    ("props", "Properties", "Alt+Enter"),
+    ("copy", "Copy full path", "Ctrl+C"),
+    ("copydir", "Copy folder path", "Ctrl+Shift+C"),
+    ("copyname", "Copy file name", "Ctrl+Shift+N"),
+    ("focus", "Go to search box", "Ctrl+L"),
+    ("preview", "Show / hide preview", "Space"),
+    ("settings", "Open Settings", "Ctrl+,"),
+];
+
+/// Index of an action in [`ACTIONS`].
+pub fn action(id: &str) -> usize {
+    ACTIONS.iter().position(|(i, _, _)| *i == id).unwrap_or(0)
+}
+
+/// The type filters, in their default order: (id, label, on by default).
+pub const TYPES: [(&str, &str, bool); 10] = [
+    ("all", "All", true),
+    ("image", "Images", true),
+    ("file", "Files", true),
+    ("dir", "Folders", true),
+    ("doc", "Documents", true),
+    ("code", "Code", true),
+    ("video", "Video", true),
+    ("audio", "Audio", false),
+    ("archive", "Archives", false),
+    ("app", "Apps", false),
+];
+
+pub fn default_types() -> Vec<(String, bool)> {
+    TYPES.iter().map(|(id, _, on)| ((*id).to_owned(), *on)).collect()
+}
+
+/// `all,image,-audio,…` → the order and which are on. Unknown ids are dropped, missing ones
+/// added at the end (off), and All is always on.
+fn parse_types(v: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for part in v.split(',').map(str::trim) {
+        let (id, on) = match part.strip_prefix('-') {
+            Some(id) => (id, false),
+            None => (part, true),
+        };
+        if TYPES.iter().any(|(t, _, _)| *t == id) && !out.iter().any(|(o, _)| o == id) {
+            out.push((id.to_owned(), on || id == "all"));
+        }
+    }
+    for (id, _, _) in TYPES {
+        if !out.iter().any(|(o, _)| o == id) {
+            out.push((id.to_owned(), id == "all"));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Like `Alt+Space` (the default; pressing it again hides the window) or `Ctrl+Shift+F`. See [`parse_hotkey`].
@@ -80,6 +138,16 @@ pub struct Settings {
     pub click_away: bool,
     pub esc_clears_filters: bool,
     pub auto_updates: bool,
+    /// One combo per [`ACTIONS`] entry, like `Ctrl+Shift+T`.
+    pub keys: Vec<String>,
+    /// Mouse: double-click opens; right-click shows in folder; Shift+right-click shows
+    /// Explorer's menu; double-click on the folder copies the path.
+    pub mouse_open: bool,
+    pub mouse_reveal: bool,
+    pub mouse_menu: bool,
+    pub mouse_copy: bool,
+    /// The type filter row: (id from [`TYPES`], shown), in order.
+    pub types: Vec<(String, bool)>,
 }
 
 pub const ZOOM_MIN: u32 = 70;
@@ -111,6 +179,12 @@ impl Default for Settings {
             click_away: false,
             esc_clears_filters: true,
             auto_updates: true,
+            keys: ACTIONS.iter().map(|(_, _, d)| (*d).to_owned()).collect(),
+            mouse_open: true,
+            mouse_reveal: true,
+            mouse_menu: true,
+            mouse_copy: true,
+            types: default_types(),
         }
     }
 }
@@ -192,6 +266,18 @@ impl Settings {
                 "clickaway" => s.click_away = on,
                 "escfilters" => s.esc_clears_filters = on,
                 "updates" => s.auto_updates = on,
+                "mouseopen" => s.mouse_open = on,
+                "mousereveal" => s.mouse_reveal = on,
+                "mousemenu" => s.mouse_menu = on,
+                "mousecopy" => s.mouse_copy = on,
+                "types" => s.types = parse_types(v),
+                k if k.starts_with("key.") => {
+                    if let Some(i) = ACTIONS.iter().position(|(id, _, _)| *id == &k[4..])
+                        && let Some(c) = parse_combo(v)
+                    {
+                        s.keys[i] = combo_text(c.0, c.1);
+                    }
+                }
                 "rect" => {
                     let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if let [x, y, w, h] = n[..]
@@ -261,6 +347,19 @@ impl Settings {
         kv("clickaway", b(self.click_away));
         kv("escfilters", b(self.esc_clears_filters));
         kv("updates", b(self.auto_updates));
+        kv("mouseopen", b(self.mouse_open));
+        kv("mousereveal", b(self.mouse_reveal));
+        kv("mousemenu", b(self.mouse_menu));
+        kv("mousecopy", b(self.mouse_copy));
+        let types: Vec<String> = self.types.iter().map(|(id, on)| if *on { id.clone() } else { format!("-{id}") }).collect();
+        kv("types", &types.join(","));
+        for (i, (id, _, d)) in ACTIONS.iter().enumerate() {
+            if let Some(k) = self.keys.get(i)
+                && k != d
+            {
+                kv(&format!("key.{id}"), k);
+            }
+        }
         if let Some((x, y, w, h)) = self.rect {
             kv("rect", &format!("{x},{y},{w},{h}"));
         }
@@ -286,30 +385,96 @@ pub const MOD_CONTROL: u32 = 2;
 pub const MOD_SHIFT: u32 = 4;
 pub const MOD_WIN: u32 = 8;
 
-/// `Ctrl+Alt+Space` → (modifiers, virtual key). Needs at least one modifier. Keys: letters,
-/// digits, `Space`, `F1`–`F24`.
-pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+/// Key names in shortcuts and the virtual keys they stand for. Letters and digits are
+/// handled separately.
+const KEY_NAMES: [(&str, u16); 29] = [
+    ("Space", 0x20),
+    ("Enter", 0x0D),
+    ("Tab", 0x09),
+    ("Esc", 0x1B),
+    ("Backspace", 0x08),
+    ("Delete", 0x2E),
+    ("Insert", 0x2D),
+    ("Home", 0x24),
+    ("End", 0x23),
+    ("PageUp", 0x21),
+    ("PageDown", 0x22),
+    ("↑", 0x26),
+    ("↓", 0x28),
+    ("←", 0x25),
+    ("→", 0x27),
+    (",", 0xBC),
+    (".", 0xBE),
+    ("/", 0xBF),
+    (";", 0xBA),
+    ("`", 0xC0),
+    ("-", 0xBD),
+    ("=", 0xBB),
+    ("[", 0xDB),
+    ("]", 0xDD),
+    ("'", 0xDE),
+    ("\\", 0xDC),
+    ("Up", 0x26),
+    ("Down", 0x28),
+    ("Left", 0x25),
+];
+
+/// The name a shortcut shows for virtual key `vk` (`None`: not usable in a shortcut).
+pub fn key_name(vk: u16) -> Option<String> {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some(char::from(vk as u8).to_string()),
+        0x60..=0x69 => Some(char::from(b'0' + (vk - 0x60) as u8).to_string()),
+        0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
+        0x27 => Some("→".into()),
+        _ => KEY_NAMES.iter().find(|(_, v)| *v == vk).map(|(n, _)| (*n).to_owned()),
+    }
+}
+
+fn key_vk(name: &str) -> Option<u16> {
+    let b = name.as_bytes();
+    if b.len() == 1 && b[0].is_ascii_alphanumeric() {
+        return Some(b[0].to_ascii_uppercase() as u16);
+    }
+    if let Some(n) = name.strip_prefix(['F', 'f']).and_then(|n| n.parse::<u16>().ok()) {
+        return (1..=24).contains(&n).then_some(0x6F + n);
+    }
+    KEY_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| *v)
+}
+
+/// `Ctrl+Shift+T` → (modifiers, virtual key). Any key from [`key_name`]; modifiers optional.
+pub fn parse_combo(s: &str) -> Option<(u32, u16)> {
     let mut mods = 0;
     let mut key = None;
+    // `Ctrl+,` splits fine; a trailing `+` would be the plus key, which shortcuts can't use.
     for part in s.split('+').map(str::trim) {
         match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => mods |= MOD_CONTROL,
             "alt" => mods |= MOD_ALT,
             "shift" => mods |= MOD_SHIFT,
             "win" | "windows" => mods |= MOD_WIN,
-            "space" => key = Some(0x20),
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => key = Some(k.to_ascii_uppercase().as_bytes()[0] as u32),
-            k if k.starts_with('f') => {
-                let n: u32 = k[1..].parse().ok()?;
-                if !(1..=24).contains(&n) {
-                    return None;
-                }
-                key = Some(0x70 + n - 1);
-            }
+            _ if key.is_none() => key = Some(key_vk(part)?),
             _ => return None,
         }
     }
-    if mods == 0 { None } else { Some((mods, key?)) }
+    Some((mods, key?))
+}
+
+/// (modifiers, virtual key) → `Ctrl+Shift+Alt+Win+Key`, the one way shortcuts are written.
+pub fn combo_text(mods: u32, vk: u16) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (m, n) in [(MOD_CONTROL, "Ctrl"), (MOD_SHIFT, "Shift"), (MOD_ALT, "Alt"), (MOD_WIN, "Win")] {
+        if mods & m != 0 {
+            parts.push(n.into());
+        }
+    }
+    parts.push(key_name(vk).unwrap_or_else(|| "?".into()));
+    parts.join("+")
+}
+
+/// The open/close shortcut → (modifiers, virtual key). Needs at least one modifier.
+pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let (mods, vk) = parse_combo(s)?;
+    if mods == 0 { None } else { Some((mods, vk as u32)) }
 }
 
 // ---- Start with Windows (HKCU Run key) ----
@@ -383,7 +548,11 @@ mod tests {
         assert_eq!(parse_hotkey("Space"), None); // no modifier
         assert_eq!(parse_hotkey("Alt"), None); // no key
         assert_eq!(parse_hotkey("Alt+F25"), None);
-        assert_eq!(parse_hotkey("Alt+Enter"), None);
+        assert_eq!(parse_hotkey("Alt+Foo"), None);
+        assert_eq!(parse_combo("Ctrl+,"), Some((MOD_CONTROL, 0xBC)));
+        assert_eq!(parse_combo("Enter"), Some((0, 0x0D)));
+        assert_eq!(combo_text(MOD_SHIFT | MOD_CONTROL, b'T' as u16), "Ctrl+Shift+T");
+        assert_eq!(combo_text(0, 0x26), "↑");
     }
 
     #[test]
@@ -413,11 +582,24 @@ mod tests {
             start_fresh: true,
             keep_filter: KeepFilter::Minutes(90),
             keep_tray: true,
+            mouse_copy: false,
+            types: parse_types("all,-image,code,audio"),
             ..Settings::default()
         };
+        let mut round = round;
+        round.keys[action("term")] = "Ctrl+Alt+T".into();
         assert_eq!(Settings::parse(&round.to_text()), round);
         assert_eq!(Settings::parse("rect=1,2,3,4").rect, None); // too small
         assert_eq!(Settings::parse(""), Settings::default());
+    }
+
+    #[test]
+    fn types_keep_every_filter_once() {
+        let t = parse_types("code,-all,bogus,code,-image");
+        assert_eq!(t[0], ("code".to_owned(), true));
+        assert_eq!(t[1], ("all".to_owned(), true)); // All can't be turned off
+        assert_eq!(t[2], ("image".to_owned(), false));
+        assert_eq!(t.len(), TYPES.len());
     }
 
     #[test]

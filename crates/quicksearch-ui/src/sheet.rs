@@ -11,15 +11,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetC
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page {
     Appearance,
+    Shortcut,
     Results,
+    Filters,
     Search,
     General,
     About,
 }
 
-const PAGES: [(Page, &str); 5] = [
+const PAGES: [(Page, &str); 7] = [
     (Page::Appearance, "Appearance"),
+    (Page::Shortcut, "Shortcut"),
     (Page::Results, "Results"),
+    (Page::Filters, "Filter bar"),
     (Page::Search, "Search"),
     (Page::General, "General"),
     (Page::About, "About & updates"),
@@ -45,6 +49,10 @@ pub(super) enum Key {
     ClickAway,
     EscFilters,
     Updates,
+    MouseOpen,
+    MouseReveal,
+    MouseMenu,
+    MouseCopy,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -65,6 +73,22 @@ pub(super) enum Act {
     ExRemove(String),
     ExAddBack(String),
     CheckNow,
+    /// Open the key editor for a shortcut (`settings::ACTIONS` index, or [`GLOBAL`]).
+    KeyOpen(usize),
+    KeyReset(usize),
+    /// Turn a modifier (a `settings::MOD_*` bit) on or off in the key editor.
+    KeyMod(u32),
+    KeyListen,
+    KeyCancel,
+    KeySave,
+    /// Press on a Filter bar row: starts dragging it.
+    TypeDrag(usize),
+    TypeTick(usize),
+    /// Move a Filter bar row up (-1) or down (1).
+    TypeMove(usize, i32),
+    TypesReset,
+    TypesCancel,
+    TypesSave,
     WinMin,
     WinMax,
     WinClose,
@@ -100,6 +124,45 @@ enum Draw {
     WinBtn(char, bool),
     /// The frame drawn around a text box (the box itself is a borderless EDIT).
     Box,
+    /// A subtle background while the item is hovered.
+    Hover,
+    /// A key cap. The `Act` is the button it belongs to (for its hover look).
+    Cap(String, CapStyle, Option<Act>),
+    /// An on/off button (the key editor's modifiers).
+    Toggle(String, bool),
+    /// A tick box: (ticked, locked).
+    Check(bool, bool),
+    /// A button that can't be pressed right now.
+    ButtonOff(String),
+    /// Where the key editor shows the keys pressed: (listening).
+    CaptureBox(bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct CapStyle {
+    big: bool,
+    /// Not the default.
+    changed: bool,
+    /// Its editor is open.
+    rec: bool,
+    /// Can't be changed (drawn quieter).
+    fixed: bool,
+}
+
+/// The key editor's id for the open/close shortcut.
+pub(super) const GLOBAL: usize = usize::MAX;
+
+/// The key editor, open under one shortcut.
+#[derive(Clone)]
+pub(super) struct KeyEdit {
+    id: usize,
+    mods: u32,
+    key: Option<u16>,
+    /// Modifiers turned on by clicking (kept while other keys are pressed).
+    clicked: Option<u32>,
+    listen: bool,
+    /// Why Save didn't work (Windows refused the shortcut).
+    error: Option<String>,
 }
 
 pub(super) struct Item {
@@ -138,6 +201,11 @@ pub(super) struct Sheet {
     min_edit: HWND,
     edit_brush: (COLORREF, HBRUSH),
     edit_font: HFONT,
+    key_edit: Option<KeyEdit>,
+    /// Unsaved Filter bar changes.
+    types_draft: Option<Vec<(String, bool)>>,
+    /// While dragging a Filter bar row: the row it would land before.
+    drop_at: Option<usize>,
 }
 
 /// Minutes in the "Keep the last type filter" menu; anything else is Custom.
@@ -244,6 +312,9 @@ pub(super) fn create(parent: HWND, inst: HINSTANCE) -> Sheet {
             min_edit,
             edit_brush: (COLORREF(u32::MAX), HBRUSH::default()),
             edit_font: HFONT::default(),
+            key_edit: None,
+            types_draft: None,
+            drop_at: None,
         }
     }
 }
@@ -253,6 +324,9 @@ pub(super) fn set_open(main: HWND, open: bool) {
     let Some((sheet, edit, list, preview, was)) = with(|a| {
         let was = a.sheet.open;
         a.sheet.open = open;
+        if !open {
+            a.sheet.types_draft = None;
+        }
         if open && !was {
             a.sheet.scroll = 0;
             a.sheet.wheel_open = false;
@@ -263,6 +337,9 @@ pub(super) fn set_open(main: HWND, open: bool) {
     };
     if open == was {
         return;
+    }
+    if !open {
+        end_edit(main);
     }
     unsafe {
         for h in [edit, list] {
@@ -461,6 +538,198 @@ impl B<'_> {
         self.y = top + h;
     }
 
+    /// A small heading above a card.
+    fn heading(&mut self, t: &str, upper: bool) {
+        let (text, font, color, h) = if upper {
+            (t.to_uppercase(), Font::SmallBold, theme::p().text_faint, 22)
+        } else {
+            (t.to_owned(), Font::Label, theme::p().text_secondary, 30)
+        };
+        let r = RECT { left: self.x0 + self.px(2), top: self.y, right: self.x1, bottom: self.y + self.px(h - 6) };
+        self.push(r, Draw::Text(text, font, color, DT_LEFT | DT_VCENTER), None);
+        self.y += self.px(h);
+    }
+
+    fn cap_w(&self, t: &str, big: bool) -> i32 {
+        let font = if big { self.a.row_font } else { self.a.small_bold_font };
+        (text_w(font, t) + self.px(if big { 18 } else { 12 })).max(self.px(if big { 30 } else { 22 }))
+    }
+
+    /// Width of caps for `parts` (`None` entries are the word "or" between alternatives).
+    fn caps_w(&self, parts: &[Option<String>], big: bool) -> i32 {
+        let gap = self.px(4);
+        parts
+            .iter()
+            .map(|p| match p {
+                Some(t) => self.cap_w(t, big),
+                None => text_w(self.a.small_font, "or") + self.px(8),
+            })
+            .sum::<i32>()
+            + gap * (parts.len() as i32 - 1).max(0)
+    }
+
+    /// Key caps ending at `right`, centred on `cy`; returns their left edge.
+    fn caps(&mut self, parts: &[Option<String>], right: i32, cy: i32, style: CapStyle, owner: Option<Act>) -> i32 {
+        let left = right - self.caps_w(parts, style.big);
+        let h = self.px(if style.big { 28 } else { 22 });
+        let mut x = left;
+        for part in parts {
+            match part {
+                Some(t) => {
+                    let w = self.cap_w(t, style.big);
+                    let r = RECT { left: x, top: cy - h / 2, right: x + w, bottom: cy + h / 2 };
+                    self.push(r, Draw::Cap(t.clone(), style, owner.clone()), None);
+                    x += w;
+                }
+                None => {
+                    let w = text_w(self.a.small_font, "or") + self.px(8);
+                    let r = RECT { left: x, top: cy - h / 2, right: x + w, bottom: cy + h / 2 };
+                    self.push(r, Draw::Text("or".into(), Font::Hint, theme::p().text_faint, DT_CENTER | DT_VCENTER), None);
+                    x += w;
+                }
+            }
+            x += self.px(4);
+        }
+        left
+    }
+
+    /// A shortcut row: the keys are a button that opens the key editor under it.
+    fn key_row(&mut self, label: &str, id: usize, combo: &str, default: &str, editing: Option<&KeyEdit>) {
+        let top = self.row_top();
+        let big = id == GLOBAL;
+        let h = self.px(if big { 54 } else { 44 });
+        let cy = top + h / 2;
+        let parts: Vec<Option<String>> = combo.split('+').map(|k| Some(k.to_owned())).collect();
+        let changed = !combo.eq_ignore_ascii_case(default);
+        let rec = editing.is_some_and(|e| e.id == id);
+        let style = CapStyle { big, changed, rec, fixed: false };
+        let right = self.x1 - self.px(14);
+        let w = self.caps_w(&parts, big) + self.px(8);
+        let area =
+            RECT { left: right - w, top: cy - self.px(if big { 19 } else { 16 }), right, bottom: cy + self.px(if big { 19 } else { 16 }) };
+        self.push(area, Draw::Hover, Some(Act::KeyOpen(id)));
+        let left = self.caps(&parts, right - self.px(4), cy, style, Some(Act::KeyOpen(id)));
+        let mut text_right = left - self.px(12);
+        if changed {
+            let d = self.px(28);
+            let r = RECT { left: area.left - self.px(4) - d, top: cy - d / 2, right: area.left - self.px(4), bottom: cy + d / 2 };
+            self.push(r, Draw::Hover, Some(Act::KeyReset(id)));
+            self.push(r, Draw::Glyph('\u{E7A7}', Font::IconSmall, theme::p().text_muted), None);
+            text_right = r.left - self.px(8);
+        }
+        let l = RECT { left: self.x0 + self.px(14), top, right: text_right, bottom: top + h };
+        self.push(l, Draw::Text(label.into(), Font::Label, theme::p().text_primary, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS), None);
+        self.y = top + h;
+        if rec && let Some(ed) = editing {
+            self.key_editor(ed);
+        }
+    }
+
+    /// A shortcut that can't be changed, or a mouse action with its on/off switch.
+    fn fixed_row(&mut self, label: &str, keys: &str, switch: Option<(Key, bool)>) {
+        let top = self.row_top();
+        let h = self.px(44);
+        let cy = top + h / 2;
+        let mut right = self.x1 - self.px(14);
+        let on = switch.is_none_or(|(_, on)| on);
+        if let Some((key, on)) = switch {
+            self.place_ctl(Ctl::Switch(key, on), right, cy);
+            right -= self.px(36 + 14);
+        }
+        let mut parts: Vec<Option<String>> = Vec::new();
+        for (i, alt) in keys.split(" / ").enumerate() {
+            if i > 0 {
+                parts.push(None);
+            }
+            parts.push(Some(alt.to_owned()));
+        }
+        let left = self.caps(&parts, right, cy, CapStyle { fixed: true, ..Default::default() }, None);
+        let p = theme::p();
+        let l = RECT { left: self.x0 + self.px(14), top, right: left - self.px(12), bottom: top + h };
+        self.push(
+            l,
+            Draw::Text(label.into(), Font::Label, if on { p.text_primary } else { p.text_faint }, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS),
+            None,
+        );
+        self.y = top + h;
+    }
+
+    /// The key editor: the keys pressed, modifier buttons, what's wrong, Cancel and Save.
+    fn key_editor(&mut self, ed: &KeyEdit) {
+        let p = theme::p();
+        let top = self.y;
+        let panel_i = self.items.len();
+        self.push(RECT::default(), Draw::Fill(p.bg_canvas, self.px(10)), None);
+        let (l, r) = (self.x0 + self.px(26), self.x1 - self.px(26));
+        let mut y = top + self.px(12);
+        // What's pressed
+        let cap = RECT { left: l, top: y, right: r, bottom: y + self.px(54) };
+        self.push(cap, Draw::CaptureBox(ed.listen), Some(Act::KeyListen));
+        let mut parts: Vec<String> = Vec::new();
+        for (bit, n) in
+            [(settings::MOD_CONTROL, "Ctrl"), (settings::MOD_SHIFT, "Shift"), (settings::MOD_ALT, "Alt"), (settings::MOD_WIN, "Win")]
+        {
+            if ed.mods & bit != 0 {
+                parts.push(n.into());
+            }
+        }
+        if let Some(name) = ed.key.and_then(settings::key_name) {
+            parts.push(name);
+        }
+        let cy = (cap.top + cap.bottom) / 2;
+        if parts.is_empty() {
+            self.push(cap, Draw::Text("Press keys · Esc clears".into(), Font::Small, p.text_muted, DT_CENTER | DT_VCENTER), None);
+        } else {
+            let plus = text_w(self.a.small_font, "+") + self.px(10);
+            let total: i32 = parts.iter().map(|t| self.cap_w(t, true)).sum::<i32>() + plus * (parts.len() as i32 - 1);
+            let mut x = (cap.left + cap.right - total) / 2;
+            for (i, t) in parts.iter().enumerate() {
+                if i > 0 {
+                    let pr = RECT { left: x, top: cap.top, right: x + plus, bottom: cap.bottom };
+                    self.push(pr, Draw::Text("+".into(), Font::Small, p.text_muted, DT_CENTER | DT_VCENTER), None);
+                    x += plus;
+                }
+                let w = self.cap_w(t, true);
+                let cr = RECT { left: x, top: cy - self.px(15), right: x + w, bottom: cy + self.px(15) };
+                self.push(cr, Draw::Cap(t.clone(), CapStyle { big: true, ..Default::default() }, None), None);
+                x += w;
+            }
+        }
+        y = cap.bottom + self.px(10);
+        // Modifier buttons
+        let gap = self.px(6);
+        let bw = (r - l - gap * 3) / 4;
+        for (i, (bit, n)) in
+            [(settings::MOD_CONTROL, "Ctrl"), (settings::MOD_SHIFT, "Shift"), (settings::MOD_ALT, "Alt"), (settings::MOD_WIN, "Win")]
+                .into_iter()
+                .enumerate()
+        {
+            let x = l + (bw + gap) * i as i32;
+            let br = RECT { left: x, top: y, right: x + bw, bottom: y + self.px(32) };
+            self.push(br, Draw::Toggle(n.into(), ed.mods & bit != 0), Some(Act::KeyMod(bit)));
+        }
+        y += self.px(32) + self.px(10);
+        // What's wrong, Cancel, Save
+        let problem = ed.error.clone().or_else(|| key_problem(&self.a.settings, ed));
+        let save_w = text_w(self.a.small_font, "Save") + self.px(30);
+        let cancel_w = text_w(self.a.small_font, "Cancel") + self.px(26);
+        let save = RECT { left: r - save_w, top: y, right: r, bottom: y + self.px(32) };
+        let cancel = RECT { left: save.left - self.px(6) - cancel_w, top: y, right: save.left - self.px(6), bottom: y + self.px(32) };
+        if problem.is_some() && ed.error.is_none() {
+            self.push(save, Draw::ButtonOff("Save".into()), None);
+        } else {
+            self.push(save, Draw::Button("Save".into(), true), Some(Act::KeySave));
+        }
+        self.push(cancel, Draw::Button("Cancel".into(), false), Some(Act::KeyCancel));
+        if let Some(msg) = problem.filter(|_| ed.key.is_some() || ed.error.is_some()) {
+            let mr = RECT { left: l, top: y, right: cancel.left - self.px(10), bottom: y + self.px(32) };
+            self.push(mr, Draw::Text(msg, Font::Small, theme::rgb(0xf0, 0x60, 0x7a), DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS), None);
+        }
+        let bottom = y + self.px(32) + self.px(12);
+        self.items[panel_i].rect = RECT { left: self.x0 + self.px(14), top, right: self.x1 - self.px(14), bottom };
+        self.y = bottom + self.px(12);
+    }
+
     /// A label on its own line at the top of a tall row (the row's body follows).
     fn row_label(&mut self, label: &str) {
         let top = self.row_top();
@@ -468,6 +737,156 @@ impl B<'_> {
         self.push(l, Draw::Text(label.into(), Font::Label, theme::p().text_primary, DT_LEFT | DT_VCENTER), None);
         self.y = l.bottom + self.px(10);
     }
+}
+
+enum KRow {
+    /// A changeable shortcut: its `settings::ACTIONS` id.
+    Edit(&'static str),
+    /// (what it does, keys; " / " between alternatives).
+    Fixed(&'static str, &'static str),
+    Mouse(&'static str, &'static str, Key),
+}
+
+const SHORTCUT_GROUPS: [(&str, &[KRow]); 5] = [
+    (
+        "Opening",
+        &[KRow::Edit("open"), KRow::Edit("reveal"), KRow::Fixed("Open result 1–9", "Ctrl+1…9"), KRow::Edit("term"), KRow::Edit("props")],
+    ),
+    ("Copying", &[KRow::Edit("copy"), KRow::Edit("copydir"), KRow::Edit("copyname")]),
+    (
+        "Moving around",
+        &[
+            KRow::Fixed("Move up / down", "↑ ↓"),
+            KRow::Fixed("Next / previous result", "Ctrl+Tab / Ctrl+Shift+Tab"),
+            KRow::Edit("focus"),
+            KRow::Fixed("Go to filter 1–9", "Alt+1…9"),
+            KRow::Edit("preview"),
+        ],
+    ),
+    (
+        "Window",
+        &[KRow::Fixed("Clear search, then hide", "Esc"), KRow::Fixed("Bigger / smaller", "Ctrl+plus / Ctrl+minus"), KRow::Edit("settings")],
+    ),
+    (
+        "Mouse",
+        &[
+            KRow::Mouse("Open", "Double-click", Key::MouseOpen),
+            KRow::Mouse("Show in folder", "Right-click", Key::MouseReveal),
+            KRow::Mouse("Show Explorer menu", "Shift+Right-click", Key::MouseMenu),
+            KRow::Mouse("Copy full path", "Double-click path", Key::MouseCopy),
+        ],
+    ),
+];
+
+/// Keys Quick Search keeps for itself: they can't be given to a shortcut.
+fn fixed_keys() -> Vec<String> {
+    let mut v: Vec<String> = [
+        "Ctrl+Z",
+        "Ctrl+Y",
+        "Ctrl+Shift+Z",
+        "Ctrl+Tab",
+        "Ctrl+Shift+Tab",
+        "Esc",
+        "↑",
+        "↓",
+        "Tab",
+        "Shift+Tab",
+        "Ctrl+=",
+        "Ctrl+-",
+        "Ctrl+0",
+        "F5",
+        "Ctrl+A",
+    ]
+    .iter()
+    .map(|k| (*k).to_owned())
+    .collect();
+    for d in '1'..='9' {
+        v.push(format!("Ctrl+{d}"));
+        v.push(format!("Alt+{d}"));
+    }
+    v
+}
+
+fn canonical(k: &str) -> Option<String> {
+    settings::parse_combo(k).map(|(m, v)| settings::combo_text(m, v))
+}
+
+/// Why the key editor's shortcut can't be saved (`None`: it can).
+fn key_problem(s: &Settings, ed: &KeyEdit) -> Option<String> {
+    let Some(vk) = ed.key else { return Some("Press the key you want.".into()) };
+    let combo = settings::combo_text(ed.mods, vk);
+    if ed.id == GLOBAL {
+        if ed.mods == 0 {
+            return Some("Add Ctrl, Alt, Shift or Win so normal typing still works.".into());
+        }
+    } else {
+        let types = matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDE | 0x08 | 0x2E);
+        if types && ed.mods & (settings::MOD_CONTROL | settings::MOD_ALT | settings::MOD_WIN) == 0 {
+            return Some("That key types in the search box. Add Ctrl or Alt.".into());
+        }
+        if fixed_keys().iter().any(|k| canonical(k).as_deref() == Some(combo.as_str())) {
+            return Some(format!("{combo} is already used by Quick Search."));
+        }
+        if canonical(&s.hotkey).as_deref() == Some(combo.as_str()) {
+            return Some(format!("{combo} is your open/close shortcut."));
+        }
+    }
+    for (i, k) in s.keys.iter().enumerate() {
+        if i != ed.id && canonical(k).as_deref() == Some(combo.as_str()) {
+            return Some(format!("{combo} is already used for “{}”.", settings::ACTIONS[i].1));
+        }
+    }
+    None
+}
+
+/// Is a shortcut being recorded (keys go to the editor, not to Quick Search)?
+pub(super) fn recording() -> bool {
+    with(|a| a.sheet.open && a.sheet.key_edit.is_some()).unwrap_or(false)
+}
+
+/// Closes the key editor. The open/close shortcut was switched off while recording: back on.
+fn end_edit(main: HWND) {
+    if with(|a| a.sheet.key_edit.take()).flatten().is_some_and(|e| e.id == GLOBAL) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(main), HOTKEY_ID);
+        }
+        register_hotkey(main);
+    }
+}
+
+/// A key pressed while the editor listens.
+fn record_key(vk: u16) {
+    let held = [
+        (VK_CONTROL, settings::MOD_CONTROL),
+        (VK_SHIFT, settings::MOD_SHIFT),
+        (VK_MENU, settings::MOD_ALT),
+        (VK_LWIN, settings::MOD_WIN),
+        (VK_RWIN, settings::MOD_WIN),
+    ]
+    .iter()
+    .filter(|(k, _)| key_down(*k))
+    .fold(0, |m, (_, b)| m | b);
+    with(|a| {
+        let Some(ed) = a.sheet.key_edit.as_mut() else { return };
+        ed.error = None;
+        ed.listen = true;
+        match vk {
+            0x1B => {
+                ed.mods = 0;
+                ed.key = None;
+                ed.clicked = None;
+            }
+            0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 => ed.mods = ed.clicked.unwrap_or(0) | held,
+            _ if settings::key_name(vk).is_some() => {
+                // Number-pad digits are saved as the number-row ones (both work).
+                ed.key = Some(if (0x60..=0x69).contains(&vk) { vk - 0x30 } else { vk });
+                ed.mods = ed.clicked.unwrap_or(0) | held;
+                ed.clicked = None;
+            }
+            _ => {}
+        }
+    });
+    redraw();
 }
 
 fn accent_index(s: &Settings) -> Option<usize> {
@@ -595,6 +1014,110 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             b.row("Preview pane", None, Ctl::Seg(Key::Preview, &["Off", "On Space", "Always"], pv));
             b.row("Size column", None, Ctl::Switch(Key::SizeCol, s.show_size));
             b.row("Modified column", None, Ctl::Switch(Key::ModCol, s.show_modified));
+            b.card_end();
+        }
+        Page::Shortcut => {
+            let ed = sh.key_edit.as_ref();
+            b.title("Shortcut");
+            b.card_begin();
+            b.key_row("Open and close Quick Search", GLOBAL, &s.hotkey, "Alt+Space", ed);
+            b.card_end();
+            b.heading("All shortcuts", false);
+            for (group, rows) in SHORTCUT_GROUPS {
+                b.heading(group, true);
+                b.card_begin();
+                for row in rows.iter() {
+                    match *row {
+                        KRow::Edit(id) => {
+                            let i = settings::action(id);
+                            let (_, label, default) = settings::ACTIONS[i];
+                            let combo = s.keys.get(i).map(String::as_str).unwrap_or(default);
+                            b.key_row(label, i, combo, default, ed);
+                        }
+                        KRow::Fixed(label, keys) => b.fixed_row(label, keys, None),
+                        KRow::Mouse(label, keys, key) => {
+                            let on = match key {
+                                Key::MouseOpen => s.mouse_open,
+                                Key::MouseReveal => s.mouse_reveal,
+                                Key::MouseMenu => s.mouse_menu,
+                                _ => s.mouse_copy,
+                            };
+                            b.fixed_row(label, keys, Some((key, on)));
+                        }
+                    }
+                }
+                b.card_end();
+            }
+        }
+        Page::Filters => {
+            b.title("Filter bar");
+            let hr = RECT { left: b.x0 + b.px(2), top: b.y - b.px(8), right: b.x1, bottom: b.y + b.px(10) };
+            b.push(hr, Draw::Text("Drag to reorder, or use the arrows.".into(), Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
+            b.y += b.px(18);
+            let draft = sh.types_draft.clone().unwrap_or_else(|| s.types.clone());
+            let n = draft.len();
+            b.card_begin();
+            for (i, (id, on)) in draft.iter().enumerate() {
+                let top = b.row_top();
+                let h = b.px(44);
+                let cy = top + h / 2;
+                let row = RECT { left: b.x0 + b.px(1), top, right: b.x1 - b.px(1), bottom: top + h };
+                b.push(row, Draw::Hover, Some(Act::TypeDrag(i)));
+                if sh.drop_at == Some(i) || (sh.drop_at == Some(n) && i + 1 == n) {
+                    let ly = if sh.drop_at == Some(i) { top } else { top + h - b.px(2) };
+                    let lr = RECT { left: b.x0 + b.px(8), top: ly, right: b.x1 - b.px(8), bottom: ly + b.px(2) };
+                    b.push(lr, Draw::Fill(p.accent, 0), None);
+                }
+                let gr = RECT { left: b.x0 + b.px(12), top, right: b.x0 + b.px(30), bottom: top + h };
+                b.push(gr, Draw::Text("⋮⋮".into(), Font::Small, p.text_faint, DT_CENTER | DT_VCENTER), None);
+                let d = b.px(18);
+                let cr = RECT { left: b.x0 + b.px(38), top: cy - d / 2, right: b.x0 + b.px(38) + d, bottom: cy + d / 2 };
+                let locked = id == "all";
+                b.push(cr, Draw::Check(*on, locked), if locked { None } else { Some(Act::TypeTick(i)) });
+                let label = settings::TYPES.iter().find(|(t, _, _)| t == id).map(|(_, l, _)| *l).unwrap_or("?");
+                let lr = RECT { left: cr.right + b.px(12), top, right: b.x1 - b.px(100), bottom: top + h };
+                b.push(
+                    lr,
+                    Draw::Text(label.into(), Font::Label, if *on { p.text_primary } else { p.text_muted }, DT_LEFT | DT_VCENTER),
+                    None,
+                );
+                let aw = b.px(30);
+                let down = RECT { left: b.x1 - b.px(14) - aw, top: cy - b.px(14), right: b.x1 - b.px(14), bottom: cy + b.px(14) };
+                let up = RECT { left: down.left - b.px(6) - aw, right: down.left - b.px(6), ..down };
+                for (r, dir, t, ok) in [(up, -1, "↑", i > 0), (down, 1, "↓", i + 1 < n)] {
+                    if ok {
+                        b.push(r, Draw::Button(t.into(), false), Some(Act::TypeMove(i, dir)));
+                    } else {
+                        b.push(r, Draw::ButtonOff(t.into()), None);
+                    }
+                }
+                b.y = top + h;
+            }
+            b.card_end();
+            // Save bar
+            let dirty = sh.types_draft.as_ref().is_some_and(|d| *d != s.types);
+            let bh = b.px(32);
+            let y = b.y - b.px(4);
+            let reset_w = text_w(a.small_font, "Reset to default") + b.px(26);
+            b.push(
+                RECT { left: b.x0, top: y, right: b.x0 + reset_w, bottom: y + bh },
+                Draw::Button("Reset to default".into(), false),
+                Some(Act::TypesReset),
+            );
+            let save_w = text_w(a.small_font, "Save") + b.px(30);
+            let save = RECT { left: b.x1 - save_w, top: y, right: b.x1, bottom: y + bh };
+            if dirty {
+                b.push(save, Draw::Button("Save".into(), true), Some(Act::TypesSave));
+                let cw = text_w(a.small_font, "Cancel") + b.px(26);
+                let cancel = RECT { left: save.left - b.px(6) - cw, top: y, right: save.left - b.px(6), bottom: y + bh };
+                b.push(cancel, Draw::Button("Cancel".into(), false), Some(Act::TypesCancel));
+                let ur = RECT { left: b.x0 + reset_w + b.px(10), top: y, right: cancel.left - b.px(10), bottom: y + bh };
+                b.push(ur, Draw::Text("Unsaved changes".into(), Font::Small, p.accent_text, DT_RIGHT | DT_VCENTER), None);
+            } else {
+                b.push(save, Draw::ButtonOff("Save".into()), None);
+            }
+            b.y = y + bh + b.px(16);
+            b.card_begin();
             b.row("Counts on type filters", None, Ctl::Switch(Key::Counts, s.type_counts));
             b.card_end();
         }
@@ -951,6 +1474,49 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
                 }
                 Draw::Glyph(g, f, c) => draw_glyph(mem, *g, r, font(*f), *c),
                 Draw::Box => theme::fill_round_rect(mem, &r, px(dpi, 8), p.bg_canvas, Some(p.input_border)),
+                Draw::Hover => {
+                    if hov {
+                        theme::fill_round_rect(mem, &r, px(dpi, 8), p.bg_elev, None);
+                    }
+                }
+                Draw::Cap(t, style, owner) => {
+                    let lit = style.rec || (owner.is_some() && hover == *owner);
+                    let border = if style.fixed { None } else { Some(if lit { p.accent } else { p.input_border }) };
+                    theme::fill_round_rect(mem, &r, px(dpi, 6), p.bg_elev, border);
+                    let fg = if style.fixed {
+                        p.text_muted
+                    } else if style.changed {
+                        p.accent_text
+                    } else {
+                        p.text_primary
+                    };
+                    draw_label(mem, t, r, font(if style.big { Font::Label } else { Font::SmallBold }), fg, DT_CENTER | DT_VCENTER);
+                }
+                Draw::Toggle(t, on) => {
+                    let (bg, fg) = if *on {
+                        (p.accent, p.accent_fg)
+                    } else {
+                        (if hov { p.bg_active } else { p.bg_elev }, if hov { p.text_primary } else { p.text_secondary })
+                    };
+                    theme::fill_round_rect(mem, &r, px(dpi, 7), bg, None);
+                    draw_label(mem, t, r, font(Font::SmallBold), fg, DT_CENTER | DT_VCENTER);
+                }
+                Draw::Check(on, locked) => {
+                    if *on {
+                        let bg = if *locked { p.text_faint } else { p.accent };
+                        theme::fill_round_rect(mem, &r, px(dpi, 5), bg, None);
+                        draw_glyph(mem, '\u{E73E}', r, font(Font::IconSmall), if *locked { p.bg_card } else { p.accent_fg });
+                    } else {
+                        theme::fill_round_rect(mem, &r, px(dpi, 5), if hov { p.bg_elev } else { p.bg_canvas }, Some(p.input_border));
+                    }
+                }
+                Draw::ButtonOff(t) => {
+                    theme::fill_round_rect(mem, &r, px(dpi, 8), p.bg_elev, None);
+                    draw_label(mem, t, r, font(Font::Small), p.text_faint, DT_CENTER | DT_VCENTER);
+                }
+                Draw::CaptureBox(listen) => {
+                    theme::fill_round_rect(mem, &r, px(dpi, 9), p.bg_card, Some(if *listen { p.accent } else { p.divider }));
+                }
                 Draw::WinBtn(g, close) => {
                     let mut fg = p.text_muted;
                     if hov {
@@ -1093,6 +1659,17 @@ fn drag_to(main: HWND, act: &Act, pt: POINT) {
             let t = ((pt.x - r.left) as f32 / (r.right - r.left).max(1) as f32).clamp(0.0, 1.0);
             hsl.2 = 25.0 + t * 60.0;
         }
+        Act::TypeDrag(from) => {
+            let rows: Vec<RECT> =
+                with(|a| a.sheet.items.iter().filter(|it| matches!(it.act, Some(Act::TypeDrag(_)))).map(|it| it.rect).collect())
+                    .unwrap_or_default();
+            let target = rows.iter().position(|r| pt.y < (r.top + r.bottom) / 2).unwrap_or(rows.len());
+            let at = (target != *from && target != from + 1).then_some(target);
+            if with(|a| std::mem::replace(&mut a.sheet.drop_at, at) != at).unwrap_or(false) {
+                redraw();
+            }
+            return;
+        }
         _ => return,
     }
     set_custom(main, hsl, true);
@@ -1154,7 +1731,9 @@ fn act(main: HWND, act: Act, pt: POINT) {
     match act {
         Act::Back => set_open(main, false),
         Act::Page(pg) => {
+            end_edit(main);
             with(|a| {
+                a.sheet.types_draft = None;
                 a.sheet.page = pg;
                 a.sheet.scroll = 0;
                 a.sheet.wheel_open = false;
@@ -1190,6 +1769,10 @@ fn act(main: HWND, act: Act, pt: POINT) {
                 Key::ClickAway => s.click_away = !s.click_away,
                 Key::EscFilters => s.esc_clears_filters = !s.esc_clears_filters,
                 Key::Updates => s.auto_updates = !s.auto_updates,
+                Key::MouseOpen => s.mouse_open = !s.mouse_open,
+                Key::MouseReveal => s.mouse_reveal = !s.mouse_reveal,
+                Key::MouseMenu => s.mouse_menu = !s.mouse_menu,
+                Key::MouseCopy => s.mouse_copy = !s.mouse_copy,
                 _ => {}
             });
             if key == Key::StartTray && settings::autostart_enabled() {
@@ -1278,6 +1861,139 @@ fn act(main: HWND, act: Act, pt: POINT) {
                 start_update_check(main, true);
             }
             redraw();
+        }
+        Act::KeyOpen(id) => {
+            let same = with(|a| a.sheet.key_edit.as_ref().is_some_and(|e| e.id == id)).unwrap_or(false);
+            end_edit(main);
+            if !same {
+                let Some((combo, sheet)) = with(|a| {
+                    let combo = if id == GLOBAL { a.settings.hotkey.clone() } else { a.settings.keys.get(id).cloned().unwrap_or_default() };
+                    (combo, a.sheet.hwnd)
+                }) else {
+                    return;
+                };
+                let (mods, key) = settings::parse_combo(&combo).map(|(m, k)| (m, Some(k))).unwrap_or((0, None));
+                if id == GLOBAL {
+                    // So pressing the current shortcut records it instead of hiding the window.
+                    unsafe {
+                        let _ = UnregisterHotKey(Some(main), HOTKEY_ID);
+                    }
+                }
+                with(|a| a.sheet.key_edit = Some(KeyEdit { id, mods, key, clicked: None, listen: true, error: None }));
+                unsafe {
+                    let _ = SetFocus(Some(sheet));
+                }
+            }
+            redraw();
+        }
+        Act::KeyReset(id) => {
+            end_edit(main);
+            change(main, |s| {
+                if id == GLOBAL {
+                    s.hotkey = "Alt+Space".into();
+                } else if let Some(k) = s.keys.get_mut(id) {
+                    *k = settings::ACTIONS[id].2.to_owned();
+                }
+            });
+        }
+        Act::KeyMod(bit) => {
+            with(|a| {
+                if let Some(ed) = a.sheet.key_edit.as_mut() {
+                    ed.mods ^= bit;
+                    ed.clicked = Some(ed.mods);
+                    ed.listen = true;
+                    ed.error = None;
+                }
+            });
+            redraw();
+        }
+        Act::KeyListen => {
+            with(|a| {
+                if let Some(ed) = a.sheet.key_edit.as_mut() {
+                    ed.listen = true;
+                }
+            });
+            redraw();
+        }
+        Act::KeyCancel => {
+            end_edit(main);
+            redraw();
+        }
+        Act::KeySave => {
+            let Some((ed, problem)) =
+                with(|a| a.sheet.key_edit.clone().map(|ed| (key_problem(&a.settings, &ed), ed))).flatten().map(|(p, e)| (e, p))
+            else {
+                return;
+            };
+            let Some(vk) = ed.key else { return };
+            if problem.is_some() {
+                return;
+            }
+            let combo = settings::combo_text(ed.mods, vk);
+            if ed.id == GLOBAL {
+                // Ask Windows first: another app may own it.
+                let ok = unsafe { RegisterHotKey(Some(main), 0x7FFE, HOT_KEY_MODIFIERS(ed.mods) | MOD_NOREPEAT, vk as u32) }.is_ok();
+                if !ok {
+                    with(|a| {
+                        if let Some(e) = a.sheet.key_edit.as_mut() {
+                            e.error = Some(format!("{combo} is already used by Windows or another app."));
+                        }
+                    });
+                    redraw();
+                    return;
+                }
+                unsafe {
+                    let _ = UnregisterHotKey(Some(main), 0x7FFE);
+                }
+                with(|a| a.sheet.key_edit = None);
+                change(main, |s| s.hotkey = combo);
+                unsafe {
+                    let _ = UnregisterHotKey(Some(main), HOTKEY_ID);
+                }
+                register_hotkey(main);
+            } else {
+                end_edit(main);
+                change(main, |s| {
+                    if let Some(k) = s.keys.get_mut(ed.id) {
+                        *k = combo;
+                    }
+                });
+            }
+        }
+        Act::TypeDrag(_) => {}
+        Act::TypeTick(i) => {
+            with(|a| {
+                let mut d = a.sheet.types_draft.clone().unwrap_or_else(|| a.settings.types.clone());
+                if let Some(t) = d.get_mut(i) {
+                    t.1 = !t.1;
+                }
+                a.sheet.types_draft = Some(d);
+            });
+            redraw();
+        }
+        Act::TypeMove(i, dir) => {
+            with(|a| {
+                let mut d = a.sheet.types_draft.clone().unwrap_or_else(|| a.settings.types.clone());
+                let j = i as i32 + dir;
+                if j >= 0 && (j as usize) < d.len() {
+                    d.swap(i, j as usize);
+                }
+                a.sheet.types_draft = Some(d);
+            });
+            redraw();
+        }
+        Act::TypesReset => {
+            with(|a| a.sheet.types_draft = Some(settings::default_types()));
+            redraw();
+        }
+        Act::TypesCancel => {
+            with(|a| a.sheet.types_draft = None);
+            redraw();
+        }
+        Act::TypesSave => {
+            if let Some(d) = with(|a| a.sheet.types_draft.take()).flatten() {
+                change(main, |s| s.types = d);
+            }
         }
         Act::WinMin => unsafe {
             let _ = ShowWindow(main, SW_MINIMIZE);
@@ -1369,7 +2085,14 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                if hit(pt).is_some()
+                let h = hit(pt);
+                if matches!(h, Some(Act::TypeDrag(_)))
+                    && let Ok(c) = LoadCursorW(None, IDC_SIZENS)
+                {
+                    SetCursor(Some(c));
+                    return LRESULT(1);
+                }
+                if h.is_some()
                     && let Ok(hand) = LoadCursorW(None, IDC_HAND)
                 {
                     SetCursor(Some(hand));
@@ -1381,6 +2104,13 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let _ = SetFocus(Some(hwnd));
                 match hit(pt) {
                     Some(a @ (Act::Wheel | Act::Bright)) => act(main, a, pt),
+                    Some(Act::TypeDrag(i)) => {
+                        with(|a| {
+                            a.sheet.dragging = Some(Act::TypeDrag(i));
+                            a.sheet.drop_at = None;
+                        });
+                        SetCapture(hwnd);
+                    }
                     Some(_) => {}
                     None => {
                         // The top strip (One bar) moves the window, like a title bar.
@@ -1395,13 +2125,26 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_LBUTTONDBLCLK => {}
             WM_LBUTTONUP => {
-                if with(|a| a.sheet.dragging.take().is_some()).unwrap_or(false) {
+                if let Some(d) = with(|a| a.sheet.dragging.take()).flatten() {
                     let _ = ReleaseCapture();
+                    if let Act::TypeDrag(from) = d {
+                        with(|a| {
+                            if let Some(to) = a.sheet.drop_at.take() {
+                                let mut list = a.sheet.types_draft.clone().unwrap_or_else(|| a.settings.types.clone());
+                                if from < list.len() {
+                                    let item = list.remove(from);
+                                    list.insert(if to > from { to - 1 } else { to }.min(list.len()), item);
+                                    a.sheet.types_draft = Some(list);
+                                }
+                            }
+                        });
+                        redraw();
+                    }
                     return LRESULT(0);
                 }
                 let pt = pt_from_lp(lp);
                 if let Some(a) = hit(pt)
-                    && !matches!(a, Act::Wheel | Act::Bright)
+                    && !matches!(a, Act::Wheel | Act::Bright | Act::TypeDrag(_))
                 {
                     act(main, a, pt);
                 }
@@ -1414,6 +2157,11 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
+            WM_KEYDOWN | WM_SYSKEYDOWN if recording() => {
+                record_key(wp.0 as u16);
+                return LRESULT(0);
+            }
+            WM_CHAR | WM_SYSCHAR | WM_SYSKEYUP if recording() => return LRESULT(0),
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
                 set_open(main, false);
                 return LRESULT(0);

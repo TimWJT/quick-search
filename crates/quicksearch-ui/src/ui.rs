@@ -31,7 +31,8 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_MENU, VK_NEXT, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_LWIN, VK_MENU, VK_NEXT, VK_RETURN, VK_RWIN,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
@@ -108,11 +109,28 @@ enum Filter {
     Documents,
     Code,
     Video,
+    Audio,
+    Archives,
+    Apps,
 }
 
 impl Filter {
-    /// The type row, in order.
-    const ROW: [Filter; 7] = [Filter::All, Filter::Images, Filter::Files, Filter::Folders, Filter::Documents, Filter::Code, Filter::Video];
+    /// The filter a `settings::TYPES` id names.
+    fn from_id(id: &str) -> Option<Filter> {
+        Some(match id {
+            "all" => Filter::All,
+            "image" => Filter::Images,
+            "file" => Filter::Files,
+            "dir" => Filter::Folders,
+            "doc" => Filter::Documents,
+            "code" => Filter::Code,
+            "video" => Filter::Video,
+            "audio" => Filter::Audio,
+            "archive" => Filter::Archives,
+            "app" => Filter::Apps,
+            _ => return None,
+        })
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -123,6 +141,9 @@ impl Filter {
             Filter::Documents => "Documents",
             Filter::Code => "Code",
             Filter::Video => "Video",
+            Filter::Audio => "Audio",
+            Filter::Archives => "Archives",
+            Filter::Apps => "Apps",
         }
     }
 
@@ -135,6 +156,9 @@ impl Filter {
             Filter::Documents => "ext:pdf;doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;rtf;txt;md;csv;epub",
             Filter::Code => "ext:rs;ts;tsx;js;jsx;py;c;cpp;h;hpp;cs;go;java;json;toml;yaml;yml;md;html;css;ps1;sh;iss",
             Filter::Video => "ext:mp4;mkv;mov;avi;webm;wmv;m4v;flv",
+            Filter::Audio => "ext:mp3;wav;flac;aac;ogg;m4a;wma;opus;aiff;mid",
+            Filter::Archives => "ext:zip;rar;7z;tar;gz;tgz;bz2;xz;zst;iso;cab",
+            Filter::Apps => "ext:exe;msi;msix;appx;lnk;bat;cmd",
         }
     }
 }
@@ -187,7 +211,7 @@ struct ChromeRects {
     win_close: RECT,
     type_track: RECT,
     /// One per `Filter::ROW`; empty when it doesn't fit.
-    type_btns: [RECT; 7],
+    type_btns: [RECT; 10],
     filter_btn: RECT,
     chips: [RECT; 2],
     clear_all: RECT,
@@ -739,9 +763,15 @@ fn row_columns(w: i32, dpi: u32, show_size: bool, show_modified: bool) -> [(i32,
     [name, folder, size, modified]
 }
 
+/// The type filters shown, in order (Settings > Filter bar).
+fn type_row(s: &Settings) -> Vec<Filter> {
+    let row: Vec<Filter> = s.types.iter().filter(|(_, on)| *on).filter_map(|(id, _)| Filter::from_id(id)).collect();
+    if row.is_empty() { vec![Filter::All] } else { row }
+}
+
 /// Labels drawn on the type buttons: (label, count text).
 fn type_labels(a: &App) -> Vec<(&'static str, String)> {
-    Filter::ROW
+    type_row(&a.settings)
         .iter()
         .enumerate()
         .map(|(i, f)| {
@@ -1249,12 +1279,13 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
             has_text,
             status_text(a),
             a.settings.one_bar,
-            type_labels(a),
+            (type_labels(a), type_row(&a.settings)),
             [a.date_filter.map(|i| format!("Modified: {}", DATES[i].0)), a.size_filter.map(|i| format!("Size: {}", SIZES[i].0))],
             (a.small_font, a.small_bold_font, a.tag_font, a.icon_font, a.icon_small_font),
         )
     });
-    let Some((dpi, cr, filter, sort, edit_focused, hover, banner_ver, has_text, status, one_bar, labels, chips, fonts)) = snap else {
+    let Some((dpi, cr, filter, sort, edit_focused, hover, banner_ver, has_text, status, one_bar, (labels, row), chips, fonts)) = snap
+    else {
         return;
     };
     let (small_font, small_bold_font, tag_font, icon_font, icon_small_font) = fonts;
@@ -1353,7 +1384,7 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
             if r.right <= r.left {
                 continue;
             }
-            let active = Filter::ROW[i] == filter;
+            let active = row.get(i) == Some(&filter);
             let (fg, cfg) = if active {
                 theme::fill_round_rect(mem, &r, px(dpi, 7), theme::p().accent, None);
                 (theme::p().accent_fg, theme::p().accent_fg)
@@ -1553,7 +1584,7 @@ fn handle_chrome_click(hwnd: HWND, hit: Hit) {
 }
 
 fn set_type_filter(hwnd: HWND, i: usize) {
-    let Some(&f) = Filter::ROW.get(i) else { return };
+    let Some(f) = with(|a| type_row(&a.settings).get(i).copied()).flatten() else { return };
     with(|a| a.filter = f);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1713,7 +1744,19 @@ fn settings_changed(hwnd: HWND, old: &Settings) {
     if old.preview != new.preview {
         request_preview();
     }
-    if old.type_counts != new.type_counts || old.fuzzy != new.fuzzy || old.hidden != new.hidden || old.excludes() != new.excludes() {
+    if old.types != new.types {
+        with(|a| {
+            if !type_row(&a.settings).contains(&a.filter) {
+                a.filter = Filter::All;
+            }
+        });
+    }
+    if old.types != new.types
+        || old.type_counts != new.type_counts
+        || old.fuzzy != new.fuzzy
+        || old.hidden != new.hidden
+        || old.excludes() != new.excludes()
+    {
         start_search(hwnd);
     }
 }
@@ -2128,7 +2171,7 @@ fn start_search(hwnd: HWND) {
             a.worker.send(Job::Recent { generation: a.generation });
         } else {
             let counts = if a.settings.type_counts && !base.is_empty() {
-                Filter::ROW.iter().map(|f| combine(&[&base, f.query_clause()])).collect()
+                type_row(&a.settings).iter().map(|f| combine(&[&base, f.query_clause()])).collect()
             } else {
                 a.counts.clear();
                 Vec::new()
@@ -2828,9 +2871,19 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
     let Some((edit, list)) = with(|a| (a.edit, a.list)) else {
         return false;
     };
+    let win = key_down(VK_LWIN) || key_down(VK_RWIN);
     let only_ctrl = ctrl && !alt && !shift;
+    let mods = [(ctrl, settings::MOD_CONTROL), (alt, settings::MOD_ALT), (shift, settings::MOD_SHIFT), (win, settings::MOD_WIN)]
+        .iter()
+        .filter(|(down, _)| *down)
+        .fold(0, |m, (_, bit)| m | bit);
+    let action = with(|a| key_action(&a.settings, mods, vk)).flatten();
     if with(|a| a.sheet.open).unwrap_or(false) {
-        if only_ctrl && vk == 0xBC {
+        // Recording a shortcut: every key goes to Settings.
+        if sheet::recording() {
+            return false;
+        }
+        if action == Some("settings") {
             open_settings(hwnd);
             return true;
         }
@@ -2840,9 +2893,23 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         }
         return false;
     }
-    // Go to search box: Ctrl+L (also Alt+D, Ctrl+F, Ctrl+K, F4 like a browser)
+    // The shortcuts set in Settings > Shortcut. A key that types (no Ctrl, Alt or Win) is left
+    // to the search box while it has the focus.
+    if let Some(id) = action {
+        let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        let typing = mods & (settings::MOD_CONTROL | settings::MOD_ALT | settings::MOD_WIN) == 0 && is_typing_key(vk);
+        let mut sel = (0u32, 0u32);
+        if id == "copy" && focused == edit {
+            send(edit, EM_GETSEL, &mut sel.0 as *mut u32 as usize, &mut sel.1 as *mut u32 as isize);
+        }
+        if !(focused == edit && (typing || sel.0 != sel.1)) {
+            run_action(hwnd, id);
+            return true;
+        }
+    }
+    // Go to search box: also Alt+D, Ctrl+F, Ctrl+K and F4, like a browser
     if (alt && !ctrl && vk == b'D' as u16)
-        || (ctrl && !alt && !shift && matches!(vk as u8, b'L' | b'F' | b'K'))
+        || (ctrl && !alt && !shift && matches!(vk as u8, b'F' | b'K'))
         || (!ctrl && !alt && vk == VK_F4.0)
     {
         unsafe {
@@ -2868,26 +2935,6 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
             }
             _ => {}
         }
-    }
-    // Open Settings: Ctrl+,
-    if only_ctrl && vk == 0xBC {
-        open_settings(hwnd);
-        return true;
-    }
-    // Copy folder path: Ctrl+Shift+C
-    if ctrl && shift && !alt && vk == b'C' as u16 {
-        copy_folder_paths(&paths_of(&selected_rows(true)));
-        return true;
-    }
-    // Copy file name: Ctrl+Shift+N
-    if ctrl && shift && !alt && vk == b'N' as u16 {
-        copy_names(&selected_rows(true));
-        return true;
-    }
-    // Open terminal here: Ctrl+Shift+T
-    if ctrl && shift && !alt && vk == b'T' as u16 {
-        open_terminal_for_paths(&paths_of(&selected_rows(true)));
-        return true;
     }
     // Open result 1-9: Ctrl+1..9
     if only_ctrl && (b'1' as u16..=b'9' as u16).contains(&vk) {
@@ -2936,6 +2983,49 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         }
     }
     false
+}
+
+/// Which changeable shortcut (an id from `settings::ACTIONS`) `mods` + `vk` is.
+fn key_action(s: &Settings, mods: u32, vk: u16) -> Option<&'static str> {
+    settings::ACTIONS
+        .iter()
+        .zip(&s.keys)
+        .find(|(_, k)| settings::parse_combo(k).is_some_and(|(m, v)| m == mods && (v == vk || numpad_twin(vk) == Some(v))))
+        .map(|((id, _, _), _)| *id)
+}
+
+/// The number-row key a number-pad key matches (`Ctrl+Num1` works like `Ctrl+1`).
+fn numpad_twin(vk: u16) -> Option<u16> {
+    (0x60..=0x69).contains(&vk).then(|| vk - 0x60 + 0x30)
+}
+
+/// Keys that put text in the search box (without Ctrl, Alt or Win) or move its caret.
+fn is_typing_key(vk: u16) -> bool {
+    matches!(vk, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0x08 | 0x2E | 0x24 | 0x23 | 0x25 | 0x27)
+}
+
+/// Does what a changeable shortcut stands for.
+fn run_action(hwnd: HWND, id: &str) {
+    match id {
+        "open" => open_selected(false),
+        "reveal" => open_selected(true),
+        "term" => open_terminal_for_paths(&paths_of(&selected_rows(true))),
+        "props" => properties_of_selected(),
+        "copy" => copy_paths(&selected_rows(true)),
+        "copydir" => copy_folder_paths(&paths_of(&selected_rows(true))),
+        "copyname" => copy_names(&selected_rows(true)),
+        "focus" => {
+            if let Some(edit) = with(|a| a.edit) {
+                unsafe {
+                    let _ = SetFocus(Some(edit));
+                }
+                send(edit, EM_SETSEL, 0, -1);
+            }
+        }
+        "preview" => toggle_preview(),
+        "settings" => open_settings(hwnd),
+        _ => {}
+    }
 }
 
 /// Moves the selection `by` rows, wrapping at either end, and focuses the list.
@@ -3002,14 +3092,6 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                     focus_list(0);
                     return LRESULT(0);
                 }
-                if vk == VK_RETURN.0 {
-                    if key_down(VK_MENU) {
-                        properties_of_selected();
-                    } else {
-                        open_selected(ctrl);
-                    }
-                    return LRESULT(0);
-                }
                 if vk == VK_ESCAPE.0 {
                     if let Some(hwnd) = with(|a| a.hwnd) {
                         handle_escape(hwnd);
@@ -3022,10 +3104,6 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                 }
             }
             WM_CHAR if matches!(wp.0, 0x0D | 0x1B | 0x7F) => return LRESULT(0),
-            WM_SYSKEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
-                properties_of_selected();
-                return LRESULT(0);
-            }
             _ => {}
         }
         DefSubclassProc(h, msg, wp, lp)
@@ -3105,23 +3183,14 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
             WM_KEYDOWN => {
                 let vk = wp.0 as u16;
                 let ctrl = key_down(VK_CONTROL);
-                if vk == VK_RETURN.0 {
-                    open_selected(ctrl);
-                    return LRESULT(0);
-                }
                 if vk == VK_ESCAPE.0 {
                     if let Some(hwnd) = with(|a| a.hwnd) {
                         handle_escape(hwnd);
                     }
                     return LRESULT(0);
                 }
-                if vk == 0x20 && !ctrl {
-                    toggle_preview();
-                    return LRESULT(0);
-                }
-                if ctrl && vk == b'C' as u16 {
-                    copy_paths(&selected_rows(true));
-                    return LRESULT(0);
+                if vk == VK_RETURN.0 || vk == 0x20 {
+                    return LRESULT(0); // not the list's own select-on-Space
                 }
                 if ctrl && vk == b'A' as u16 {
                     let all = LVITEMW { stateMask: LVIS_SELECTED, state: LVIS_SELECTED, ..Default::default() };
@@ -3139,10 +3208,6 @@ unsafe extern "system" fn list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                     }
                     return LRESULT(0);
                 }
-            }
-            WM_SYSKEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
-                properties_of_selected();
-                return LRESULT(0);
             }
             WM_SYSKEYDOWN if wp.0 as u16 == VK_F10.0 && key_down(VK_SHIFT) => {
                 show_context_menu(None);
@@ -3417,10 +3482,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         NM_DBLCLK => {
                             // Only a double-click on a row does something; empty space below the rows doesn't.
                             let act = &*(lp.0 as *const NMITEMACTIVATE);
+                            let (m_open, m_copy) = with(|a| (a.settings.mouse_open, a.settings.mouse_copy)).unwrap_or((true, true));
                             if act.iItem >= 0 {
-                                if column_at(act.ptAction.x) == Some(1) {
+                                if m_copy && column_at(act.ptAction.x) == Some(1) {
                                     copy_paths(&[act.iItem as usize]);
-                                } else {
+                                } else if m_open {
                                     open_selected(key_down(VK_CONTROL));
                                 }
                             }
@@ -3428,8 +3494,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         NM_RCLICK => {
                             let act = &*(lp.0 as *const NMITEMACTIVATE);
-                            if act.iItem >= 0 {
-                                if key_down(VK_SHIFT) {
+                            let (m_reveal, m_menu) = with(|a| (a.settings.mouse_reveal, a.settings.mouse_menu)).unwrap_or((true, true));
+                            let shift = key_down(VK_SHIFT);
+                            if act.iItem >= 0 && (if shift { m_menu } else { true }) {
+                                // With "show in folder" off, a right-click shows Explorer's menu instead.
+                                if shift || !m_reveal {
                                     let mut pt = POINT::default();
                                     let _ = GetCursorPos(&mut pt);
                                     show_context_menu(Some(pt));
