@@ -6,7 +6,9 @@ use super::*;
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetTextMetricsW, IntersectClipRect, StretchDIBits, TEXTMETRICW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page {
@@ -32,7 +34,6 @@ const PAGES: [(Page, &str); 7] = [
 /// A setting a segmented control or switch changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Key {
-    TopBar,
     Theme,
     Rows,
     Striped,
@@ -48,6 +49,8 @@ pub(super) enum Key {
     StartTray,
     ClickAway,
     EscFilters,
+    EscHides,
+    FolderHide,
     Updates,
     MouseOpen,
     MouseReveal,
@@ -93,9 +96,6 @@ pub(super) enum Act {
     TypesReset,
     TypesCancel,
     TypesSave,
-    WinMin,
-    WinMax,
-    WinClose,
 }
 
 #[derive(Clone, Copy)]
@@ -125,7 +125,6 @@ enum Draw {
     Button(String, bool),
     Dropdown(String),
     Glyph(char, Font, COLORREF),
-    WinBtn(char, bool),
     /// The frame drawn around a text box (the box itself is a borderless EDIT).
     Box,
     /// A subtle background while the item is hovered.
@@ -212,6 +211,10 @@ pub(super) struct Sheet {
     types_draft: Option<Vec<(String, bool)>>,
     /// While dragging a Filter bar row: the row it would land before.
     drop_at: Option<usize>,
+    /// The control the arrow keys, Tab, Enter and Space work on.
+    focus: Option<Act>,
+    /// The focus ring shows once the keyboard was used (a click hides it again).
+    kbd: bool,
 }
 
 /// Minutes in the "Keep the last type filter" menu; anything else is Custom.
@@ -321,6 +324,8 @@ pub(super) fn create(parent: HWND, inst: HINSTANCE) -> Sheet {
             key_edit: None,
             types_draft: None,
             drop_at: None,
+            focus: None,
+            kbd: false,
         }
     }
 }
@@ -336,6 +341,8 @@ pub(super) fn set_open(main: HWND, open: bool) {
         if open && !was {
             a.sheet.scroll = 0;
             a.sheet.wheel_open = false;
+            a.sheet.focus = Some(Act::Page(a.sheet.page));
+            a.sheet.kbd = false;
         }
         (a.sheet.hwnd, a.edit, a.list, a.preview, was)
     }) else {
@@ -927,31 +934,7 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
     let dpi = a.dpi;
     let p = theme::p();
     let mut items: Vec<Item> = Vec::new();
-    let one_bar = a.settings.one_bar;
-    let strip_h = if one_bar { px(dpi, 44) } else { 0 };
-
-    // Top strip (One bar): window buttons; the rest drags the window.
-    if one_bar {
-        let bw = px(dpi, 40);
-        let top = px(dpi, 2);
-        let right = w - px(dpi, 4);
-        let zoomed = unsafe { IsZoomed(a.hwnd) }.as_bool();
-        for (i, (act, g)) in
-            [(Act::WinClose, GLYPH_CLOSE), (Act::WinMax, if zoomed { GLYPH_RESTORE } else { GLYPH_MAX }), (Act::WinMin, GLYPH_MIN)]
-                .into_iter()
-                .enumerate()
-        {
-            let r = RECT { left: right - bw * (i as i32 + 1), top, right: right - bw * i as i32, bottom: top + px(dpi, 38) };
-            items.push(Item { rect: r, draw: Draw::WinBtn(g, act == Act::WinClose), act: Some(act), pane: false });
-        }
-        let t = RECT { left: px(dpi, 18), top: 0, right: w / 2, bottom: strip_h };
-        items.push(Item {
-            rect: t,
-            draw: Draw::Text("Settings".into(), Font::Title, p.text_primary, DT_LEFT | DT_VCENTER),
-            act: None,
-            pane: false,
-        });
-    }
+    let strip_h = 0;
 
     // Left nav
     let nav_w = px(dpi, 188);
@@ -980,7 +963,6 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
         Page::Appearance => {
             b.title("Appearance");
             b.card_begin();
-            b.row("Top of the window", None, Ctl::Seg(Key::TopBar, &["One bar", "Title bar"], if s.one_bar { 0 } else { 1 }));
             let theme_i = match s.theme {
                 settings::Theme::Dark => 0,
                 settings::Theme::Light => 1,
@@ -1233,6 +1215,12 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             }
             b.row("Hide when I click away", None, Ctl::Switch(Key::ClickAway, s.click_away));
             b.row("Esc clears filters too", None, Ctl::Switch(Key::EscFilters, s.esc_clears_filters));
+            b.row(
+                "Esc closes Quick Search",
+                Some("Once the search box and filters are empty"),
+                Ctl::Switch(Key::EscHides, s.esc_hides),
+            );
+            b.row("Close after opening a folder", Some("Opening a file always closes it"), Ctl::Switch(Key::FolderHide, s.hide_on_folder));
             b.card_end();
             b.heading("Sounds", true);
             b.card_begin();
@@ -1341,12 +1329,12 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
         return;
     }
     let Some((items, edits, pane, max_scroll)) = with(|a| build(a, &a.sheet, w, h)) else { return };
-    let Some((dpi, hover, hsl, fonts)) = with(|a| {
+    let Some((dpi, hover, hsl, fonts, focus)) = with(|a| {
         let fonts: Vec<HFONT> = [Font::Title, Font::Label, Font::Hint, Font::Small, Font::SmallBold, Font::Icon, Font::IconSmall]
             .iter()
             .map(|f| font_of(a, *f))
             .collect();
-        (a.dpi, a.sheet.hover.clone(), a.sheet.hsl, fonts)
+        (a.dpi, a.sheet.hover.clone(), a.sheet.hsl, fonts, a.sheet.focus.clone().filter(|_| a.sheet.kbd))
     }) else {
         return;
     };
@@ -1564,15 +1552,15 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
                 Draw::CaptureBox(listen) => {
                     theme::fill_round_rect(mem, &r, px(dpi, 9), p.bg_card, Some(if *listen { p.accent } else { p.divider }));
                 }
-                Draw::WinBtn(g, close) => {
-                    let mut fg = p.text_muted;
-                    if hov {
-                        theme::fill_round_rect(mem, &r, px(dpi, 7), if *close { p.close_hover } else { p.bg_elev }, None);
-                        fg = if *close { theme::rgb(0xff, 0xff, 0xff) } else { p.text_primary };
-                    }
-                    draw_glyph(mem, *g, r, font(Font::IconSmall), fg);
-                }
             }
+        }
+        // Keyboard focus ring (in the pane it stays inside the pane's clip).
+        if let Some(it) = focus.and_then(|f| items.iter().find(|it| it.act.as_ref() == Some(&f))) {
+            let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(mem, None);
+            if it.pane {
+                let _ = IntersectClipRect(mem, pane.left, pane.top, pane.right, pane.bottom);
+            }
+            theme::frame_round_rect(mem, &it.rect, px(dpi, 8), p.accent, px(dpi, 2));
         }
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old);
@@ -1816,7 +1804,6 @@ fn act_now(main: HWND, act: Act, pt: POINT) {
             redraw();
         }
         Act::Seg(key, i) => change(main, |s| match key {
-            Key::TopBar => s.one_bar = i == 0,
             Key::Theme => s.theme = [settings::Theme::Dark, settings::Theme::Light, settings::Theme::System][i],
             Key::Rows => s.compact = i == 0,
             Key::Preview => s.preview = [PreviewMode::Off, PreviewMode::Space, PreviewMode::Always][i],
@@ -1840,6 +1827,8 @@ fn act_now(main: HWND, act: Act, pt: POINT) {
                 Key::StartTray => s.start_tray = !s.start_tray,
                 Key::ClickAway => s.click_away = !s.click_away,
                 Key::EscFilters => s.esc_clears_filters = !s.esc_clears_filters,
+                Key::EscHides => s.esc_hides = !s.esc_hides,
+                Key::FolderHide => s.hide_on_folder = !s.hide_on_folder,
                 Key::Updates => s.auto_updates = !s.auto_updates,
                 Key::MouseOpen => s.mouse_open = !s.mouse_open,
                 Key::MouseReveal => s.mouse_reveal = !s.mouse_reveal,
@@ -2069,16 +2058,205 @@ fn act_now(main: HWND, act: Act, pt: POINT) {
                 change(main, |s| s.types = d);
             }
         }
-        Act::WinMin => unsafe {
-            let _ = ShowWindow(main, SW_MINIMIZE);
-        },
-        Act::WinMax => unsafe {
-            let _ = ShowWindow(main, if IsZoomed(main).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
-        },
-        Act::WinClose => unsafe {
-            let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
-        },
     }
+}
+
+/// Esc in Settings: closes the colour picker if it is open, otherwise goes back to the search.
+fn escape(main: HWND) {
+    let wheel = with(|a| {
+        let open = a.sheet.wheel_open;
+        a.sheet.wheel_open = false;
+        if open {
+            a.sheet.focus = Some(Act::Rainbow);
+        }
+        (open, a.sheet.hwnd)
+    });
+    match wheel {
+        Some((true, sheet)) => {
+            unsafe {
+                let _ = SetFocus(Some(sheet));
+            }
+            sfx(Sfx::Click);
+            redraw();
+        }
+        _ => set_open(main, false),
+    }
+}
+
+/// Controls the keyboard can reach (not the colour wheel, brightness bar or drag handles).
+fn focusable(a: &Act) -> bool {
+    !matches!(a, Act::Wheel | Act::Bright | Act::TypeDrag(_))
+}
+
+/// Arrow keys, Tab, Home/End, Enter and Space in Settings. ↑/↓ move between rows (in the
+/// left list they switch pages), ←/→ between controls in a row and between the list and the
+/// page, Tab/Shift+Tab through everything, Ctrl+Tab through the pages. Returns false for other keys.
+fn nav_key(main: HWND, vk: u16) -> bool {
+    let ctrl = key_down(VK_CONTROL);
+    let shift = key_down(VK_SHIFT);
+    if !matches!(vk, 0x09 | 0x0D | 0x20 | 0x23 | 0x24 | 0x25..=0x28) || key_down(VK_MENU) {
+        return false;
+    }
+    // Ctrl+Tab / Ctrl+Shift+Tab: next / previous page.
+    if ctrl && vk == VK_TAB.0 {
+        let Some(cur) = with(|a| a.sheet.page) else { return true };
+        let i = PAGES.iter().position(|(p, _)| *p == cur).unwrap_or(0) as isize;
+        let next = PAGES[(i + if shift { -1 } else { 1 }).rem_euclid(PAGES.len() as isize) as usize].0;
+        with(|a| {
+            a.sheet.focus = Some(Act::Page(next));
+            a.sheet.kbd = true;
+        });
+        act(main, Act::Page(next), POINT::default());
+        return true;
+    }
+    if ctrl {
+        return false;
+    }
+    let Some((items, pane, focus)) = with(|a| {
+        let items: Vec<(Act, RECT, bool)> = a
+            .sheet
+            .items
+            .iter()
+            .filter_map(|it| it.act.clone().filter(focusable).map(|act| (act, it.rect, it.pane)))
+            .fold(Vec::new(), |mut v, (act, r, p)| {
+                if !v.iter().any(|(x, _, _): &(Act, RECT, bool)| *x == act) {
+                    v.push((act, r, p));
+                }
+                v
+            });
+        (items, a.sheet.pane, a.sheet.focus.clone())
+    }) else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+    let cur = focus.as_ref().and_then(|f| items.iter().position(|(a, _, _)| a == f));
+    let Some(cur) = cur else {
+        // Nothing focused yet: start on the current page in the left list.
+        if let Some(start) = with(|a| Act::Page(a.sheet.page)) {
+            set_focus(start, pane);
+        }
+        return true;
+    };
+    let (cur_act, cr, in_pane) = items[cur].clone();
+    // Enter / Space: press the focused control.
+    if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+        with(|a| a.sheet.kbd = true);
+        if cur_act == Act::Volume {
+            return true;
+        }
+        let pt = POINT { x: (cr.left + cr.right) / 2, y: (cr.top + cr.bottom) / 2 };
+        act(main, cur_act, pt);
+        return true;
+    }
+    // ←/→ on the volume slider change the volume.
+    if cur_act == Act::Volume && (vk == VK_LEFT.0 || vk == VK_RIGHT.0) {
+        let v = with(|a| a.settings.volume).unwrap_or(60) as i32 + if vk == VK_LEFT.0 { -10 } else { 10 };
+        change(main, |s| s.volume = v.clamp(10, 100) as u32);
+        sfx(Sfx::Tick);
+        with(|a| a.sheet.kbd = true);
+        redraw();
+        return true;
+    }
+    let cy = |r: &RECT| (r.top + r.bottom) / 2;
+    let cx = |r: &RECT| (r.left + r.right) / 2;
+    let tol = with(|a| px(a.dpi, 8)).unwrap_or(8);
+    let n = items.len();
+    let target: Option<usize> = if vk == VK_TAB.0 {
+        Some(if shift { (cur + n - 1) % n } else { (cur + 1) % n })
+    } else if vk == VK_HOME.0 || vk == VK_END.0 {
+        let same: Vec<usize> = (0..n).filter(|&i| items[i].2 == in_pane).collect();
+        if vk == VK_HOME.0 { same.first().copied() } else { same.last().copied() }
+    } else if !in_pane {
+        // The left list: ↑/↓ move (and switch page), → goes into the page.
+        let nav: Vec<usize> = (0..n).filter(|&i| !items[i].2).collect();
+        let at = nav.iter().position(|&i| i == cur).unwrap_or(0);
+        match vk {
+            v if v == VK_UP.0 => at.checked_sub(1).map(|j| nav[j]),
+            v if v == VK_DOWN.0 => nav.get(at + 1).copied(),
+            v if v == VK_RIGHT.0 => {
+                // The first control that is on screen, else the first one.
+                (0..n).find(|&i| items[i].2 && items[i].1.top >= pane.top && items[i].1.bottom <= pane.bottom).or((0..n).find(|&i| items[i].2))
+            }
+            _ => None,
+        }
+    } else {
+        let pane_items: Vec<usize> = (0..n).filter(|&i| items[i].2).collect();
+        match vk {
+            v if v == VK_UP.0 || v == VK_DOWN.0 => {
+                let down = v == VK_DOWN.0;
+                let y0 = cy(&cr);
+                // The nearest row above / below, then the control in it closest across.
+                let row_y = pane_items
+                    .iter()
+                    .map(|&i| cy(&items[i].1))
+                    .filter(|&y| if down { y > y0 + tol } else { y < y0 - tol })
+                    .min_by_key(|&y| (y - y0).abs());
+                row_y.and_then(|ry| {
+                    pane_items
+                        .iter()
+                        .copied()
+                        .filter(|&i| (cy(&items[i].1) - ry).abs() <= tol)
+                        .min_by_key(|&i| (cx(&items[i].1) - cx(&cr)).abs())
+                })
+            }
+            v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
+                let right = v == VK_RIGHT.0;
+                let x0 = cx(&cr);
+                let same_row = pane_items
+                    .iter()
+                    .copied()
+                    .filter(|&i| (cy(&items[i].1) - cy(&cr)).abs() <= tol)
+                    .filter(|&i| if right { cx(&items[i].1) > x0 } else { cx(&items[i].1) < x0 })
+                    .min_by_key(|&i| (cx(&items[i].1) - x0).abs());
+                match same_row {
+                    Some(i) => Some(i),
+                    // ← from the first control in a row goes back to the left list.
+                    None if !right => with(|a| Act::Page(a.sheet.page)).and_then(|p| items.iter().position(|(a, _, _)| *a == p)),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    with(|a| a.sheet.kbd = true);
+    if let Some(t) = target {
+        let next = items[t].0.clone();
+        // Moving through the left list opens that page, like tabs.
+        if let Act::Page(pg) = next
+            && (vk == VK_UP.0 || vk == VK_DOWN.0)
+        {
+            set_focus(next.clone(), pane);
+            act(main, Act::Page(pg), POINT::default());
+            return true;
+        }
+        if next != cur_act {
+            sfx(Sfx::Tick);
+        }
+        set_focus(next, pane);
+    } else {
+        redraw();
+    }
+    true
+}
+
+/// Focuses `act` (shows the ring) and scrolls the page so it is in view.
+fn set_focus(act: Act, pane: RECT) {
+    with(|a| {
+        let rect = a.sheet.items.iter().find(|it| it.act.as_ref() == Some(&act) && it.pane).map(|it| it.rect);
+        if let Some(r) = rect {
+            let margin = px(a.dpi, 16);
+            if r.top < pane.top + margin {
+                a.sheet.scroll = (a.sheet.scroll - (pane.top + margin - r.top)).clamp(0, a.sheet.max_scroll);
+            } else if r.bottom > pane.bottom - margin {
+                a.sheet.scroll = (a.sheet.scroll + (r.bottom - (pane.bottom - margin))).clamp(0, a.sheet.max_scroll);
+            }
+        }
+        a.sheet.focus = Some(act);
+        a.sheet.kbd = true;
+    });
+    redraw();
 }
 
 /// `n` of a unit, in minutes, at least 1 and at most a year.
@@ -2179,6 +2357,13 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_LBUTTONDOWN => {
                 let pt = pt_from_lp(lp);
                 let _ = SetFocus(Some(hwnd));
+                let clicked = hit(pt);
+                with(|a| {
+                    a.sheet.kbd = false;
+                    if clicked.is_some() {
+                        a.sheet.focus = clicked;
+                    }
+                });
                 match hit(pt) {
                     Some(a @ (Act::Wheel | Act::Bright | Act::Volume)) => act(main, a, pt),
                     Some(Act::TypeDrag(i)) => {
@@ -2188,15 +2373,7 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         });
                         SetCapture(hwnd);
                     }
-                    Some(_) => {}
-                    None => {
-                        // The top strip (One bar) moves the window, like a title bar.
-                        let strip = with(|a| a.sheet.pane.top).unwrap_or(0);
-                        if pt.y < strip {
-                            let _ = ReleaseCapture();
-                            SendMessageW(main, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
-                        }
-                    }
+                    _ => {}
                 }
                 return LRESULT(0);
             }
@@ -2243,9 +2420,11 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_CHAR | WM_SYSCHAR | WM_SYSKEYUP if recording() => return LRESULT(0),
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-                set_open(main, false);
+                escape(main);
                 return LRESULT(0);
             }
+            WM_KEYDOWN if nav_key(main, wp.0 as u16) => return LRESULT(0),
+            WM_CHAR if matches!(wp.0, 0x09 | 0x20 | 0x0D) => return LRESULT(0),
             WM_COMMAND => {
                 let id = loword(wp.0) as usize;
                 if hiword(wp.0) == EN_CHANGE {
@@ -2310,7 +2489,17 @@ unsafe extern "system" fn sheet_edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
             if key == VK_ESCAPE.0 || key == 0x1B {
                 if msg == WM_KEYDOWN {
-                    set_open(main, false);
+                    escape(main);
+                }
+                return LRESULT(0);
+            }
+            // Tab leaves the box for the next control.
+            if key == VK_TAB.0 || key == 0x09 {
+                if msg == WM_KEYDOWN
+                    && let Some(sheet) = with(|a| a.sheet.hwnd)
+                {
+                    let _ = SetFocus(Some(sheet));
+                    nav_key(main, VK_TAB.0);
                 }
                 return LRESULT(0);
             }

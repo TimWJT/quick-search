@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    FillRect, HDC, HFONT, HGDIOBJ, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FillRect, GetStockObject, HDC, HFONT, HGDIOBJ, NULL_BRUSH, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -295,6 +295,20 @@ pub unsafe fn fill_round_rect(hdc: HDC, rc: &RECT, radius: i32, fill: COLORREF, 
         SelectObject(hdc, old_b);
         SelectObject(hdc, old_p);
         let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(pen.into());
+    }
+}
+
+/// A rounded outline `width` pixels thick, drawn just outside `rc` (the keyboard focus ring).
+pub unsafe fn frame_round_rect(hdc: HDC, rc: &RECT, radius: i32, color: COLORREF, width: i32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width.max(1), color);
+        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+        let g = width / 2 + 1;
+        let _ = RoundRect(hdc, rc.left - g, rc.top - g, rc.right + g, rc.bottom + g, radius + g * 2, radius + g * 2);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
         let _ = DeleteObject(pen.into());
     }
 }

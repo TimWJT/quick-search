@@ -105,9 +105,6 @@ pub struct Settings {
     pub preview: PreviewMode,
     /// Last window position and size in pixels (`None` until the window was first moved).
     pub rect: Option<(i32, i32, i32, i32)>,
-    /// "One bar": the search box and the window buttons share one row (no title bar).
-    /// Otherwise Windows' own title bar is shown.
-    pub one_bar: bool,
     /// Size of everything in the window, in percent (Ctrl+plus / Ctrl+minus).
     pub zoom: u32,
     /// Compact (28 px) or comfortable (36 px) rows.
@@ -137,6 +134,10 @@ pub struct Settings {
     pub start_tray: bool,
     pub click_away: bool,
     pub esc_clears_filters: bool,
+    /// Esc in an empty search box (with no filters left) hides the window.
+    pub esc_hides: bool,
+    /// Opening a folder (or showing a file in its folder) hides the window too. Opening a file always does.
+    pub hide_on_folder: bool,
     pub auto_updates: bool,
     /// One combo per [`ACTIONS`] entry, like `Ctrl+Shift+T`.
     pub keys: Vec<String>,
@@ -156,6 +157,8 @@ pub struct Settings {
 
 pub const ZOOM_MIN: u32 = 70;
 pub const ZOOM_MAX: u32 = 200;
+/// The size a new install starts at (and Ctrl+0 goes back to).
+pub const ZOOM_DEFAULT: u32 = 130;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -163,8 +166,7 @@ impl Default for Settings {
             hotkey: "Alt+Space".into(),
             preview: PreviewMode::Always,
             rect: None,
-            one_bar: true,
-            zoom: 100,
+            zoom: ZOOM_DEFAULT,
             compact: true,
             striped: true,
             type_counts: true,
@@ -182,6 +184,8 @@ impl Default for Settings {
             start_tray: false,
             click_away: false,
             esc_clears_filters: true,
+            esc_hides: true,
+            hide_on_folder: false,
             auto_updates: true,
             keys: ACTIONS.iter().map(|(_, _, d)| (*d).to_owned()).collect(),
             mouse_open: true,
@@ -237,7 +241,6 @@ impl Settings {
                         _ => PreviewMode::Always,
                     }
                 }
-                "topbar" => s.one_bar = v != "title",
                 "zoom" => {
                     if let Ok(z) = v.parse::<u32>() {
                         s.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
@@ -272,6 +275,8 @@ impl Settings {
                 "starttray" => s.start_tray = on,
                 "clickaway" => s.click_away = on,
                 "escfilters" => s.esc_clears_filters = on,
+                "eschide" => s.esc_hides = on,
+                "folderhide" => s.hide_on_folder = on,
                 "updates" => s.auto_updates = on,
                 "mouseopen" => s.mouse_open = on,
                 "mousereveal" => s.mouse_reveal = on,
@@ -329,7 +334,6 @@ impl Settings {
                 PreviewMode::Always => "always",
             },
         );
-        kv("topbar", if self.one_bar { "one" } else { "title" });
         kv("zoom", &self.zoom.to_string());
         kv("rows", if self.compact { "compact" } else { "comfortable" });
         kv("striped", b(self.striped));
@@ -360,6 +364,8 @@ impl Settings {
         kv("starttray", b(self.start_tray));
         kv("clickaway", b(self.click_away));
         kv("escfilters", b(self.esc_clears_filters));
+        kv("eschide", b(self.esc_hides));
+        kv("folderhide", b(self.hide_on_folder));
         kv("updates", b(self.auto_updates));
         kv("mouseopen", b(self.mouse_open));
         kv("mousereveal", b(self.mouse_reveal));
@@ -581,7 +587,6 @@ mod tests {
                 hotkey: "Ctrl+Shift+F".into(),
                 preview: PreviewMode::Off,
                 rect: Some((10, 20, 800, 600)),
-                one_bar: false,
                 zoom: ZOOM_MAX,
                 ..Settings::default()
             }
@@ -599,6 +604,8 @@ mod tests {
             start_fresh: true,
             keep_filter: KeepFilter::Minutes(90),
             keep_tray: true,
+            esc_hides: false,
+            hide_on_folder: true,
             mouse_copy: false,
             sound: false,
             volume: 35,
