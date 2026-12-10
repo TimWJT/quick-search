@@ -30,9 +30,9 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_RETURN,
-    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+    GetKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    UnregisterHotKey, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_F10, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
@@ -316,6 +316,8 @@ struct App {
     update_event: Arc<Mutex<Option<UpdateEvent>>>,
     /// Typed text not searched yet (the short typing delay is still running).
     search_due: bool,
+    /// A divider (Name|Folder, or the preview pane's edge) being dragged.
+    col_drag: Option<ColDrag>,
     /// Enter was pressed before this search's results came in: open the top result (or show
     /// it in its folder) as soon as they do, instead of a row from the previous search.
     open_pending: Option<bool>,
@@ -637,6 +639,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             update_event: Arc::new(Mutex::new(None)),
             search_due: false,
             open_pending: None,
+            col_drag: None,
         };
         APP.with(|c| *c.borrow_mut() = Some(app));
         with(|a| a.pv_open = a.settings.preview == PreviewMode::Always);
@@ -759,18 +762,106 @@ fn short_count(n: u64) -> String {
 }
 
 /// The x ranges of the Name, Folder, Size and Modified columns in a list `w` pixels wide
-/// (`(x, x)` for a column that's turned off).
-fn row_columns(w: i32, dpi: u32, show_size: bool, show_modified: bool) -> [(i32, i32); 4] {
+/// (`(x, x)` for a column that's turned off). `cols` is (Size shown, Modified shown, Name width in %).
+fn row_columns(w: i32, dpi: u32, cols: (bool, bool, u32)) -> [(i32, i32); 4] {
+    let (show_size, show_modified, name_pct) = cols;
     let pad = px(dpi, 12);
     let gap = px(dpi, 10);
     let right = w - pad;
     let modified = if show_modified { (right - px(dpi, 104), right) } else { (right + gap, right + gap) };
     let size = if show_size { (modified.0 - gap - px(dpi, 74), modified.0 - gap) } else { (modified.0, modified.0) };
     let avail = (size.0 - gap - pad).max(0);
-    let name_w = (w * 34 / 100).max(px(dpi, 150)).min(avail);
+    let name_w = (w * name_pct as i32 / 100).max(px(dpi, 90)).min(avail);
     let name = (pad, pad + name_w);
     let folder = ((name.1 + gap).min(size.0), (size.0 - gap).max(name.1 + gap).min(size.0));
     [name, folder, size, modified]
+}
+
+/// Width of the preview pane in a window `w` wide (Settings > drag its left edge). The default
+/// 30% keeps the old 260–400 px range; a width picked by dragging is kept as it is.
+fn preview_width(w: i32, dpi: u32, pct: u32) -> i32 {
+    let pw = w * pct as i32 / 100;
+    let pw = if pct == settings::PREVIEW_PCT_DEFAULT { pw.clamp(px(dpi, 260), px(dpi, 400)) } else { pw };
+    pw.clamp(px(dpi, 200), (w - px(dpi, 360)).max(px(dpi, 200)))
+}
+
+/// What a press on a divider is dragging.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ColDrag {
+    /// The line between the Name and Folder column headers.
+    Name,
+    /// The left edge of the preview pane.
+    Preview,
+}
+
+/// The Name|Folder divider under `pt` (main window client coordinates).
+fn name_divider_at(pt: POINT) -> bool {
+    with(|a| {
+        let cr = a.chrome;
+        let x = (cr.cols[0].right + cr.cols[1].left) / 2;
+        cr.cols[1].right > cr.cols[1].left && pt.y >= cr.col_header.top && pt.y < cr.col_header.bottom && (pt.x - x).abs() <= px(a.dpi, 6)
+    })
+    .unwrap_or(false)
+}
+
+/// Is the pointer (preview client `x`) on the preview pane's left edge?
+fn preview_edge_at(x: i32) -> bool {
+    with(|a| x >= 0 && x <= px(a.dpi, 5)).unwrap_or(false)
+}
+
+/// Follows the mouse while dragging a divider; `x` is in main window client coordinates.
+fn drag_divider(hwnd: HWND, x: i32) {
+    let Some((kind, list, dpi)) = with(|a| (a.col_drag, a.list, a.dpi)) else { return };
+    let mut wr = RECT::default();
+    let mut lr = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut wr);
+        let _ = GetClientRect(list, &mut lr);
+    }
+    match kind {
+        Some(ColDrag::Name) => {
+            if lr.right <= 0 {
+                return;
+            }
+            let pct = ((x - px(dpi, 12)) * 100 / lr.right).clamp(settings::NAME_PCT_MIN as i32, settings::NAME_PCT_MAX as i32) as u32;
+            if with(|a| std::mem::replace(&mut a.settings.name_pct, pct) != pct).unwrap_or(false) {
+                layout(hwnd);
+                unsafe {
+                    let _ = InvalidateRect(Some(list), None, false);
+                }
+            }
+        }
+        Some(ColDrag::Preview) => {
+            if wr.right <= 0 {
+                return;
+            }
+            let pw = (wr.right - x).clamp(px(dpi, 200), (wr.right - px(dpi, 360)).max(px(dpi, 200)));
+            let pct = (pw * 100 / wr.right).clamp(settings::PREVIEW_PCT_MIN as i32, settings::PREVIEW_PCT_MAX as i32) as u32;
+            // A drag never lands on the old 30% default (that one is capped at 400 px).
+            let pct = if pct == settings::PREVIEW_PCT_DEFAULT { pct + 1 } else { pct };
+            if with(|a| std::mem::replace(&mut a.settings.preview_pct, pct) != pct).unwrap_or(false) {
+                layout(hwnd);
+            }
+        }
+        None => {}
+    }
+}
+
+/// Ends a divider drag and saves the new width.
+fn end_divider_drag() {
+    if with(|a| {
+        let was = a.col_drag.take().is_some();
+        if was {
+            a.settings_mtime = a.settings.save();
+        }
+        was
+    })
+    .unwrap_or(false)
+    {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+    }
 }
 
 /// The type filters shown, in order (Settings > Filter bar).
@@ -797,7 +888,7 @@ fn type_labels(a: &App) -> Vec<(&'static str, String)> {
 
 /// Computes where everything goes and moves the child controls.
 fn layout(hwnd: HWND) {
-    let Some((edit, list, preview, show_preview, dpi, has_text, has_banner, labels, fonts, chips, cols_on)) = with(|a| {
+    let Some((edit, list, preview, show_preview, dpi, has_text, has_banner, labels, fonts, chips, cols_on, preview_pct)) = with(|a| {
         (
             a.edit,
             a.list,
@@ -809,7 +900,8 @@ fn layout(hwnd: HWND) {
             type_labels(a),
             (a.small_bold_font, a.tag_font, a.small_font),
             [a.date_filter.map(|i| format!("Modified: {}", DATES[i].0)), a.size_filter.map(|i| format!("Size: {}", SIZES[i].0))],
-            (a.settings.show_size, a.settings.show_modified),
+            (a.settings.show_size, a.settings.show_modified, a.settings.name_pct),
+            a.settings.preview_pct,
         )
     }) else {
         return;
@@ -910,7 +1002,7 @@ fn layout(hwnd: HWND) {
         y = header_bottom;
 
         let body_h = (h - y).max(0);
-        let preview_w = if show_preview && w > px(dpi, 720) { (w * 30 / 100).clamp(px(dpi, 260), px(dpi, 400)) } else { 0 };
+        let preview_w = if show_preview && w > px(dpi, 720) { preview_width(w, dpi, preview_pct) } else { 0 };
         let list_w = (w - preview_w).max(0);
 
         let col_h = px(dpi, 28);
@@ -922,7 +1014,7 @@ fn layout(hwnd: HWND) {
         let mut lrc = RECT::default();
         let _ = GetClientRect(list, &mut lrc);
         send(list, LVM_SETCOLUMNWIDTH, 0, lrc.right.max(100) as isize);
-        for (i, (l, r)) in row_columns(lrc.right, dpi, cols_on.0, cols_on.1).into_iter().enumerate() {
+        for (i, (l, r)) in row_columns(lrc.right, dpi, cols_on).into_iter().enumerate() {
             cr.cols[i] = RECT { left: l, top: y, right: r, bottom: cr.col_header.bottom };
         }
 
@@ -1069,12 +1161,12 @@ fn show(hwnd: HWND) {
 
 // ---- Undo / redo -------------------------------------------------------------------------
 
-/// What undo puts back: the search, its filters and the settings.
+/// What undo puts back: the search, its date/size filters and the settings. Switching type tabs
+/// (All, Folders, ...) is not an undo step: it's one click to switch back, and undoing it was noise.
 #[derive(Clone, PartialEq)]
 struct Snap {
     settings: Settings,
     text: String,
-    filter: Filter,
     date: Option<usize>,
     size: Option<usize>,
 }
@@ -1091,13 +1183,7 @@ struct Hist {
 const UNDO_MERGE_MS: u128 = 700;
 
 fn snap(a: &App) -> Snap {
-    Snap {
-        settings: Settings { rect: None, ..a.settings.clone() },
-        text: search_text(a.edit),
-        filter: a.filter,
-        date: a.date_filter,
-        size: a.size_filter,
-    }
+    Snap { settings: Settings { rect: None, ..a.settings.clone() }, text: search_text(a.edit), date: a.date_filter, size: a.size_filter }
 }
 
 /// Notes the current state after a change, for undo.
@@ -1150,7 +1236,6 @@ fn undo_redo(hwnd: HWND, redo: bool) {
         if a.settings != old {
             a.settings_mtime = a.settings.save();
         }
-        a.filter = target.filter;
         a.date_filter = target.date;
         a.size_filter = target.size;
         a.past_filling = true;
@@ -1177,7 +1262,7 @@ fn undo_redo(hwnd: HWND, redo: bool) {
     }
     sheet::redraw();
     sfx(Sfx::Undo);
-    let search = before.text != target.text || before.filter != target.filter || before.date != target.date || before.size != target.size;
+    let search = before.text != target.text || before.date != target.date || before.size != target.size;
     flash_status(&format!("{} {} change", if redo { "Redid" } else { "Undid" }, if search { "search" } else { "setting" }));
 }
 
@@ -1619,6 +1704,19 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
             ("Size", Sort::SizeAsc, Sort::SizeDesc),
             ("Modified", Sort::ModifiedAsc, Sort::ModifiedDesc),
         ];
+        // The Name|Folder divider: drag it to give the folder path more room.
+        if cr.cols[1].right > cr.cols[1].left {
+            let x = (cr.cols[0].right + cr.cols[1].left) / 2;
+            let dragging = with(|a| a.col_drag == Some(ColDrag::Name)).unwrap_or(false);
+            let inset = if dragging { 0 } else { px(dpi, 7) };
+            let line = RECT {
+                left: x - if dragging { 1 } else { 0 },
+                top: cr.col_header.top + inset,
+                right: x + 1,
+                bottom: cr.col_header.bottom - 1 - inset,
+            };
+            theme::fill_rect_color(mem, &line, if dragging { theme::p().accent } else { theme::p().divider });
+        }
         for (i, (name, up, down)) in heads.iter().enumerate() {
             let text = if sort == *up {
                 format!("{name} ▲")
@@ -1948,7 +2046,7 @@ unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
             recent,
             a.hovered_row == Some(row),
             a.settings.striped && row % 2 == 1,
-            (a.settings.show_size, a.settings.show_modified),
+            (a.settings.show_size, a.settings.show_modified, a.settings.name_pct),
         ))
     })
     .flatten();
@@ -1979,7 +2077,7 @@ unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
             theme::fill_rect_color(mem, &bar, theme::p().accent);
         }
 
-        let cols = row_columns(w, dpi, cols_on.0, cols_on.1);
+        let cols = row_columns(w, dpi, cols_on);
         // Name: icon, highlighted name, Recent tag
         let (nl, nr) = cols[0];
         let (mut iw, mut ih) = (16, 16);
@@ -2022,12 +2120,12 @@ unsafe fn draw_list_row(dis: &DRAWITEMSTRUCT) {
 
 /// Which column of the list is at list-client `x` (0 Name, 1 Folder, 2 Size, 3 Modified).
 fn column_at(x: i32) -> Option<usize> {
-    let (list, dpi, cols_on) = with(|a| (a.list, a.dpi, (a.settings.show_size, a.settings.show_modified)))?;
+    let (list, dpi, cols_on) = with(|a| (a.list, a.dpi, (a.settings.show_size, a.settings.show_modified, a.settings.name_pct)))?;
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(list, &mut rc);
     }
-    row_columns(rc.right, dpi, cols_on.0, cols_on.1).iter().position(|&(l, r)| x >= l && x < r)
+    row_columns(rc.right, dpi, cols_on).iter().position(|&(l, r)| x >= l && x < r)
 }
 
 // ---- Tray icon and hotkey ---------------------------------------------------------------
@@ -2626,6 +2724,98 @@ fn copy_paths(rows: &[usize]) {
     copy_raw_paths(&paths_of(rows));
 }
 
+/// Ctrl+C: the files themselves (paste them in Explorer, or here with Ctrl+V), plus their paths as text.
+fn copy_files(rows: &[usize]) {
+    let Some(hwnd) = with(|a| a.hwnd) else { return };
+    let paths = paths_of(rows);
+    let refs: Vec<&[u8]> = paths.iter().map(|p| p.as_slice()).collect();
+    if !refs.is_empty() && shell::copy_files(hwnd, &refs) {
+        flash_status(&if refs.len() == 1 { "Copied".to_owned() } else { format!("Copied {} items", refs.len()) });
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+/// After files changed on disk: search again once the index has caught up.
+fn refresh_soon(hwnd: HWND) {
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_SEARCH, 600, None);
+    }
+}
+
+/// The folder a path is in, as UTF-16 (no trailing 0).
+fn parent_folder(path: &[u8]) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let w = fmt::wide_wtf8(path);
+    let p = PathBuf::from(std::ffi::OsString::from_wide(&w[..w.len().saturating_sub(1)]));
+    let parent = p.parent().filter(|x| !x.as_os_str().is_empty())?;
+    Some(parent.as_os_str().encode_wide().collect())
+}
+
+/// Ctrl+V: copies the files on the clipboard into the folder of the selected result, like
+/// pasting in Explorer while looking at that folder. A name that's taken gets " - Copy".
+fn paste_files(hwnd: HWND) {
+    let rows = selected_rows(true);
+    let (files, cut) = shell::clipboard_files(hwnd);
+    if files.is_empty() {
+        flash_status("Nothing to paste: copy a file first");
+        return;
+    }
+    let Some(dest) = paths_of(&rows).first().and_then(|p| parent_folder(p)) else {
+        flash_status("Pick a result first: pasting goes into its folder");
+        return;
+    };
+    let folder = String::from_utf16_lossy(&dest);
+    let name = folder.rsplit('\\').next().unwrap_or(&folder).to_owned();
+    match shell::paste_into(hwnd, &files, &dest, cut) {
+        shell::FileOp::Done => {
+            sfx(Sfx::Bind);
+            flash_status(&format!("{} {} into {name}", if cut { "Moved" } else { "Pasted" }, plural(files.len(), "item")));
+            refresh_soon(hwnd);
+        }
+        shell::FileOp::Cancelled => refresh_soon(hwnd),
+        shell::FileOp::Failed => flash_status("Couldn't paste there"),
+    }
+}
+
+/// Alt+Shift+D: a copy of each selected item next to it ("Report - Copy.pdf").
+fn duplicate_selected(hwnd: HWND) {
+    let paths = paths_of(&selected_rows(true));
+    let refs: Vec<&[u8]> = paths.iter().map(|p| p.as_slice()).collect();
+    if refs.is_empty() {
+        return;
+    }
+    match shell::duplicate(hwnd, &refs) {
+        shell::FileOp::Done => {
+            sfx(Sfx::Bind);
+            flash_status(&format!("Duplicated {}", plural(refs.len(), "item")));
+            refresh_soon(hwnd);
+        }
+        shell::FileOp::Cancelled => refresh_soon(hwnd),
+        shell::FileOp::Failed => flash_status("Couldn't duplicate that"),
+    }
+}
+
+/// Delete: moves the selected items to the Recycle Bin (Ctrl+Z in Explorer brings them back).
+fn delete_selected(hwnd: HWND) {
+    let paths = paths_of(&selected_rows(false));
+    let refs: Vec<&[u8]> = paths.iter().map(|p| p.as_slice()).collect();
+    if refs.is_empty() {
+        return;
+    }
+    match shell::recycle(hwnd, &refs) {
+        shell::FileOp::Done => {
+            sfx(Sfx::Del);
+            flash_status(&format!("Moved {} to the Recycle Bin", plural(refs.len(), "item")));
+            refresh_soon(hwnd);
+        }
+        shell::FileOp::Cancelled => refresh_soon(hwnd),
+        shell::FileOp::Failed => flash_status("Couldn't move that to the Recycle Bin"),
+    }
+}
+
 fn copy_folder_paths(paths: &[Vec<u8>]) {
     let Some(hwnd) = with(|a| a.hwnd) else { return };
     let text: Vec<String> = paths
@@ -3085,7 +3275,12 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         if id == "copy" && focused == edit {
             send(edit, EM_GETSEL, &mut sel.0 as *mut u32 as usize, &mut sel.1 as *mut u32 as isize);
         }
-        if !(focused == edit && (typing || sel.0 != sel.1)) {
+        // Ctrl+V in the search box pastes text, unless files were copied (then they go next to
+        // the selected result, or the top one, like Ctrl+C takes the top one).
+        let text_paste = id == "paste" && focused == edit && !shell::clipboard_has_files();
+        // The Delete key can be switched off; in the search box it always deletes text.
+        let del_off = id == "delete" && (!with(|a| a.settings.del_key).unwrap_or(true) || focused == edit);
+        if !(focused == edit && (typing || sel.0 != sel.1)) && !text_paste && !del_off {
             run_action(hwnd, id);
             return true;
         }
@@ -3204,7 +3399,10 @@ fn run_action(hwnd: HWND, id: &str) {
         "reveal" => open_selected(true),
         "term" => open_terminal_for_paths(&paths_of(&selected_rows(true))),
         "props" => properties_of_selected(),
-        "copy" => copy_paths(&selected_rows(true)),
+        "copy" => copy_files(&selected_rows(true)),
+        "paste" => paste_files(hwnd),
+        "dup" => duplicate_selected(hwnd),
+        "delete" => delete_selected(hwnd),
         "copydir" => copy_folder_paths(&paths_of(&selected_rows(true))),
         "copyname" => copy_names(&selected_rows(true)),
         "focus" => {
@@ -3489,6 +3687,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(b.0 as isize);
                 }
             }
+            WM_LBUTTONDOWN if name_divider_at(pt_from_lp(lp)) => {
+                with(|a| a.col_drag = Some(ColDrag::Name));
+                SetCapture(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if with(|a| a.col_drag.is_some()).unwrap_or(false) => {
+                drag_divider(hwnd, pt_from_lp(lp).x);
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                end_divider_drag();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             WM_MOUSEMOVE => {
                 let next = hit_test_chrome(pt_from_lp(lp));
                 let changed = with(|a| {
@@ -3523,6 +3735,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    if (name_divider_at(pt) || with(|a| a.col_drag.is_some()).unwrap_or(false))
+                        && let Ok(c) = LoadCursorW(None, IDC_SIZEWE)
+                    {
+                        SetCursor(Some(c));
+                        return LRESULT(1);
+                    }
                     if hit_test_chrome(pt).is_some() {
                         if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
                             SetCursor(Some(hand));
@@ -3532,6 +3750,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             WM_LBUTTONUP => {
+                if with(|a| a.col_drag.is_some()).unwrap_or(false) {
+                    end_divider_drag();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if let Some(hit) = hit_test_chrome(pt_from_lp(lp)) {
                     handle_chrome_click(hwnd, hit);
                     return LRESULT(0);
@@ -3876,6 +4099,21 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
+            WM_LBUTTONDOWN if preview_edge_at(pt_from_lp(lp).x) => {
+                with(|a| a.col_drag = Some(ColDrag::Preview));
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if with(|a| a.col_drag == Some(ColDrag::Preview)).unwrap_or(false) => {
+                if let Some(main) = with(|a| a.hwnd) {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(main, &mut pt);
+                    drag_divider(main, pt.x);
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => end_divider_drag(),
             WM_MOUSEMOVE => {
                 let next = hit_test_preview(pt_from_lp(lp));
                 let changed = with(|a| {
@@ -3907,6 +4145,12 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    if (preview_edge_at(pt.x) || with(|a| a.col_drag.is_some()).unwrap_or(false))
+                        && let Ok(c) = LoadCursorW(None, IDC_SIZEWE)
+                    {
+                        SetCursor(Some(c));
+                        return LRESULT(1);
+                    }
                     if hit_test_preview(pt).is_some()
                         && let Ok(hand) = LoadCursorW(None, IDC_HAND)
                     {
@@ -3916,6 +4160,10 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 }
             }
             WM_LBUTTONUP => {
+                if with(|a| a.col_drag.is_some()).unwrap_or(false) {
+                    end_divider_drag();
+                    return LRESULT(0);
+                }
                 if let Some(hit) = hit_test_preview(pt_from_lp(lp)) {
                     preview_action_click(hit);
                     return LRESULT(0);

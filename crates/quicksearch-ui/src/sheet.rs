@@ -58,6 +58,7 @@ pub(super) enum Key {
     MouseCopy,
     Sound,
     SoundHover,
+    DeleteWorks,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -184,6 +185,7 @@ struct Edits {
     exclude: Option<RECT>,
     hex: Option<RECT>,
     minutes: Option<RECT>,
+    find: Option<RECT>,
 }
 
 pub(super) struct Sheet {
@@ -204,6 +206,10 @@ pub(super) struct Sheet {
     ex_edit: HWND,
     hex_edit: HWND,
     min_edit: HWND,
+    /// "Search settings" box at the top of the left list.
+    find_edit: HWND,
+    /// What's typed in it: the page shows matching settings from every page.
+    query: String,
     edit_brush: (COLORREF, HBRUSH),
     edit_font: HFONT,
     key_edit: Option<KeyEdit>,
@@ -232,6 +238,7 @@ const SHEET_CLASS: PCWSTR = w!("QuickSearchSettings");
 const ID_EX_EDIT: usize = 40;
 const ID_HEX_EDIT: usize = 41;
 const ID_MIN_EDIT: usize = 42;
+const ID_FIND_EDIT: usize = 43;
 
 /// A custom-time value shown as (number, unit index: 0 minutes, 1 hours, 2 days).
 fn split_minutes(m: u32) -> (u32, usize) {
@@ -303,6 +310,9 @@ pub(super) fn create(parent: HWND, inst: HINSTANCE) -> Sheet {
         send(hex_edit, EM_SETLIMITTEXT, 7, 0);
         let min_edit = edit(ID_MIN_EDIT, ES_NUMBER as u32);
         send(min_edit, EM_SETLIMITTEXT, 5, 0);
+        let find_edit = edit(ID_FIND_EDIT, 0);
+        let cue = wide("Search settings");
+        send(find_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         Sheet {
             hwnd,
             open: false,
@@ -319,6 +329,8 @@ pub(super) fn create(parent: HWND, inst: HINSTANCE) -> Sheet {
             ex_edit,
             hex_edit,
             min_edit,
+            find_edit,
+            query: String::new(),
             edit_brush: (COLORREF(u32::MAX), HBRUSH::default()),
             edit_font: HFONT::default(),
             key_edit: None,
@@ -339,6 +351,10 @@ pub(super) fn set_open(main: HWND, open: bool) {
             a.sheet.types_draft = None;
         }
         if open && !was {
+            a.sheet.query.clear();
+            unsafe {
+                let _ = SetWindowTextW(a.sheet.find_edit, PCWSTR::null());
+            }
             a.sheet.scroll = 0;
             a.sheet.wheel_open = false;
             a.sheet.focus = Some(Act::Page(a.sheet.page));
@@ -426,6 +442,11 @@ struct B<'a> {
     card: Option<usize>,
     rows_in_card: usize,
     edits: Edits,
+    /// The settings search, lower-cased words (empty: show the page as usual).
+    q: Vec<String>,
+    /// Where the next card starts if it ends up empty (items, y): set by a heading.
+    pending: Option<(usize, i32)>,
+    card_mark: (usize, i32),
 }
 
 enum Ctl {
@@ -445,13 +466,28 @@ impl B<'_> {
         self.items.push(Item { rect, draw, act, pane: true });
     }
 
+    /// Whether something labelled `text` matches the settings search (always, with none).
+    fn shows(&self, text: &str) -> bool {
+        let t = text.to_lowercase();
+        self.q.iter().all(|w| t.contains(w.as_str()))
+    }
+
+    fn searching(&self) -> bool {
+        !self.q.is_empty()
+    }
+
     fn title(&mut self, t: &str) {
+        // While searching, the page names are put in by `build`.
+        if self.searching() {
+            return;
+        }
         let r = RECT { left: self.x0, top: self.y, right: self.x1, bottom: self.y + self.px(24) };
         self.push(r, Draw::Text(t.into(), Font::Title, theme::p().text_primary, DT_LEFT | DT_VCENTER), None);
         self.y += self.px(36);
     }
 
     fn card_begin(&mut self) {
+        self.card_mark = self.pending.take().unwrap_or((self.items.len(), self.y));
         self.items.push(Item { rect: RECT::default(), draw: Draw::Card, act: None, pane: true });
         self.card = Some(self.items.len() - 1);
         self.rows_in_card = 0;
@@ -465,6 +501,13 @@ impl B<'_> {
     }
 
     fn card_end(&mut self) {
+        // A card the search left empty goes, with its heading.
+        if self.searching() && self.rows_in_card == 0 {
+            self.card = None;
+            self.items.truncate(self.card_mark.0);
+            self.y = self.card_mark.1;
+            return;
+        }
         if let Some(i) = self.card.take() {
             self.items[i].rect.bottom = self.y;
         }
@@ -531,6 +574,9 @@ impl B<'_> {
     }
 
     fn row(&mut self, label: &str, hint: Option<&str>, c: Ctl) {
+        if !self.shows(&format!("{label} {}", hint.unwrap_or(""))) {
+            return;
+        }
         let top = self.row_top();
         let h = self.px(if hint.is_some() { 60 } else { 48 });
         let cy = top + h / 2;
@@ -553,6 +599,7 @@ impl B<'_> {
 
     /// A small heading above a card.
     fn heading(&mut self, t: &str, upper: bool) {
+        self.pending = Some((self.items.len(), self.y));
         let (text, font, color, h) = if upper {
             (t.to_uppercase(), Font::SmallBold, theme::p().text_faint, 22)
         } else {
@@ -608,6 +655,9 @@ impl B<'_> {
 
     /// A shortcut row: the keys are a button that opens the key editor under it.
     fn key_row(&mut self, label: &str, id: usize, combo: &str, default: &str, editing: Option<&KeyEdit>) {
+        if !self.shows(&format!("{label} {combo} shortcut key")) {
+            return;
+        }
         let top = self.row_top();
         let big = id == GLOBAL;
         let h = self.px(if big { 54 } else { 44 });
@@ -640,6 +690,9 @@ impl B<'_> {
 
     /// A shortcut that can't be changed, or a mouse action with its on/off switch.
     fn fixed_row(&mut self, label: &str, keys: &str, switch: Option<(Key, bool)>) {
+        if !self.shows(&format!("{label} {keys} shortcut key")) {
+            return;
+        }
         let top = self.row_top();
         let h = self.px(44);
         let cy = top + h / 2;
@@ -758,14 +811,26 @@ enum KRow {
     /// (what it does, keys; " / " between alternatives).
     Fixed(&'static str, &'static str),
     Mouse(&'static str, &'static str, Key),
+    /// An on/off setting among the shortcuts: (label, hint).
+    Switch(&'static str, &'static str, Key),
 }
 
-const SHORTCUT_GROUPS: [(&str, &[KRow]); 5] = [
+const SHORTCUT_GROUPS: [(&str, &[KRow]); 6] = [
     (
         "Opening",
         &[KRow::Edit("open"), KRow::Edit("reveal"), KRow::Fixed("Open result 1–9", "Ctrl+1…9"), KRow::Edit("term"), KRow::Edit("props")],
     ),
-    ("Copying", &[KRow::Edit("copy"), KRow::Edit("copydir"), KRow::Edit("copyname")]),
+    (
+        "Files",
+        &[
+            KRow::Edit("copy"),
+            KRow::Edit("paste"),
+            KRow::Edit("dup"),
+            KRow::Edit("delete"),
+            KRow::Switch("Delete key works", "Off: the Delete key does nothing in the results", Key::DeleteWorks),
+        ],
+    ),
+    ("Copying paths", &[KRow::Edit("copydir"), KRow::Edit("copyname")]),
     (
         "Moving around",
         &[
@@ -840,7 +905,9 @@ fn key_problem(s: &Settings, ed: &KeyEdit) -> Option<String> {
             return Some("Add Ctrl, Alt, Shift or Win so normal typing still works.".into());
         }
     } else {
-        let types = matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDE | 0x08 | 0x2E);
+        // Delete is fine for "Move to Recycle Bin": in the search box it still deletes text.
+        let types = matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDE | 0x08 | 0x2E)
+            && !(vk == 0x2E && ed.id == settings::action("delete"));
         if types && ed.mods & (settings::MOD_CONTROL | settings::MOD_ALT | settings::MOD_WIN) == 0 {
             return Some("That key types in the search box. Add Ctrl or Alt.".into());
         }
@@ -862,7 +929,7 @@ fn key_problem(s: &Settings, ed: &KeyEdit) -> Option<String> {
 /// Is one of Settings' text boxes focused (Ctrl+Z there undoes its typing)?
 pub(super) fn typing() -> bool {
     let f = unsafe { GetFocus() };
-    with(|a| [a.sheet.ex_edit, a.sheet.hex_edit, a.sheet.min_edit].contains(&f)).unwrap_or(false)
+    with(|a| [a.sheet.ex_edit, a.sheet.hex_edit, a.sheet.min_edit, a.sheet.find_edit].contains(&f)).unwrap_or(false)
 }
 
 /// Is a shortcut being recorded (keys go to the editor, not to Quick Search)?
@@ -944,9 +1011,21 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
     let back = RECT { left: px(dpi, 8), top: y, right: nav_w - px(dpi, 8), bottom: y + px(dpi, 30) };
     items.push(Item { rect: back, draw: Draw::Nav("←  Back".into(), false), act: Some(Act::Back), pane: false });
     y = back.bottom + px(dpi, 8);
+    // Search settings
+    let find = RECT { left: px(dpi, 8), top: y, right: nav_w - px(dpi, 8), bottom: y + px(dpi, 32) };
+    items.push(Item { rect: find, draw: Draw::Box, act: None, pane: false });
+    let find_edit = RECT { left: find.left + px(dpi, 22), ..find };
+    items.push(Item {
+        rect: RECT { left: find.left + px(dpi, 4), right: find.left + px(dpi, 26), ..find },
+        draw: Draw::Glyph('\u{E721}', Font::IconSmall, p.text_muted),
+        act: None,
+        pane: false,
+    });
+    y = find.bottom + px(dpi, 8);
+    let searching = !sh.query.trim().is_empty();
     for (page, label) in PAGES {
         let r = RECT { left: px(dpi, 8), top: y, right: nav_w - px(dpi, 8), bottom: y + px(dpi, 34) };
-        items.push(Item { rect: r, draw: Draw::Nav(label.into(), page == sh.page), act: Some(Act::Page(page)), pane: false });
+        items.push(Item { rect: r, draw: Draw::Nav(label.into(), page == sh.page && !searching), act: Some(Act::Page(page)), pane: false });
         y = r.bottom + px(dpi, 2);
     }
     let div = RECT { left: nav_w - 1, top: strip_h, right: nav_w, bottom: h };
@@ -956,10 +1035,57 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
     let pane = RECT { left: nav_w, top: strip_h, right: w, bottom: h };
     let x0 = nav_w + px(dpi, 24);
     let x1 = (w - px(dpi, 24)).min(x0 + px(dpi, 640)).max(x0 + px(dpi, 200));
-    let mut b =
-        B { a, items: Vec::new(), y: strip_h + px(dpi, 18) - sh.scroll, x0, x1, card: None, rows_in_card: 0, edits: Edits::default() };
+    let q: Vec<String> = sh.query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let mut b = B {
+        a,
+        items: Vec::new(),
+        y: strip_h + px(dpi, 18) - sh.scroll,
+        x0,
+        x1,
+        card: None,
+        rows_in_card: 0,
+        edits: Edits::default(),
+        q,
+        pending: None,
+        card_mark: (0, 0),
+    };
+    b.edits.find = Some(find_edit);
+    if b.searching() {
+        // Matching settings from every page, under each page's name.
+        for (page, label) in PAGES {
+            let mark = (b.items.len(), b.y);
+            let r = RECT { left: b.x0, top: b.y, right: b.x1, bottom: b.y + b.px(24) };
+            b.push(r, Draw::Text(label.into(), Font::Title, p.text_primary, DT_LEFT | DT_VCENTER), None);
+            b.y += b.px(36);
+            let after = b.items.len();
+            page_body(&mut b, sh, page);
+            if b.items.len() == after {
+                b.items.truncate(mark.0);
+                b.y = mark.1;
+            }
+        }
+        if b.items.is_empty() {
+            let r = RECT { left: b.x0, top: b.y, right: b.x1, bottom: b.y + b.px(40) };
+            let t = format!("No settings match “{}”", sh.query.trim());
+            b.push(r, Draw::Text(t, Font::Label, p.text_muted, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS), None);
+            b.y = r.bottom;
+        }
+    } else {
+        page_body(&mut b, sh, sh.page);
+    }
+    let content_bottom = b.y + sh.scroll + px(dpi, 24);
+    let max_scroll = (content_bottom - h).max(0);
+    let edits = b.edits;
+    items.extend(b.items);
+    (items, edits, pane, max_scroll)
+}
+
+/// One page's cards. While searching, rows that don't match leave themselves out.
+fn page_body(b: &mut B<'_>, sh: &Sheet, page: Page) {
+    let a = b.a;
     let s = &a.settings;
-    match sh.page {
+    let p = theme::p();
+    match page {
         Page::Appearance => {
             b.title("Appearance");
             b.card_begin();
@@ -969,37 +1095,39 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
                 settings::Theme::System => 2,
             };
             b.row("Theme", None, Ctl::Seg(Key::Theme, &["Dark", "Light", "Match Windows"], theme_i));
-            b.row_label("Accent colour");
-            let sz = b.px(26);
-            let mut x = b.x0 + b.px(14);
-            let sel = accent_index(s);
-            for (i, (_, _, c)) in theme::ACCENTS.iter().enumerate() {
+            if b.shows("Accent colour color") {
+                b.row_label("Accent colour");
+                let sz = b.px(26);
+                let mut x = b.x0 + b.px(14);
+                let sel = accent_index(s);
+                for (i, (_, _, c)) in theme::ACCENTS.iter().enumerate() {
+                    let r = RECT { left: x, top: b.y, right: x + sz, bottom: b.y + sz };
+                    b.push(r, Draw::Swatch(*c, sel == Some(i)), Some(Act::Accent(i)));
+                    x += sz + b.px(8);
+                }
                 let r = RECT { left: x, top: b.y, right: x + sz, bottom: b.y + sz };
-                b.push(r, Draw::Swatch(*c, sel == Some(i)), Some(Act::Accent(i)));
-                x += sz + b.px(8);
-            }
-            let r = RECT { left: x, top: b.y, right: x + sz, bottom: b.y + sz };
-            let custom = if sel.is_none() { theme::parse_hex(&s.accent) } else { None };
-            b.push(r, Draw::Rainbow(sel.is_none(), custom), Some(Act::Rainbow));
-            b.y += sz + b.px(14);
-            if sh.wheel_open {
-                let d = b.px(170);
-                let wr = RECT { left: b.x0 + b.px(14), top: b.y, right: b.x0 + b.px(14) + d, bottom: b.y + d };
-                b.push(wr, Draw::Wheel, Some(Act::Wheel));
-                let cx = wr.right + b.px(22);
-                let cr = (b.x1 - b.px(14)).min(cx + b.px(220));
-                let lab = RECT { left: cx, top: b.y + b.px(6), right: cr, bottom: b.y + b.px(24) };
-                b.push(lab, Draw::Text("Brightness".into(), Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
-                let bar = RECT { left: cx, top: lab.bottom + b.px(6), right: cr, bottom: lab.bottom + b.px(28) };
-                b.push(bar, Draw::Bright, Some(Act::Bright));
-                let pv = RECT { left: cx, top: bar.bottom + b.px(16), right: cx + b.px(30), bottom: bar.bottom + b.px(46) };
-                b.push(pv, Draw::Fill(theme::hsl(sh.hsl.0, sh.hsl.1, sh.hsl.2), b.px(8)), None);
-                let hr = RECT { left: pv.right + b.px(10), top: pv.top, right: pv.right + b.px(120), bottom: pv.bottom };
-                b.push(hr, Draw::Box, None);
-                b.edits.hex = Some(hr);
-                let done = RECT { left: cx, top: pv.bottom + b.px(18), right: cx + b.px(80), bottom: pv.bottom + b.px(50) };
-                b.push(done, Draw::Button("Done".into(), true), Some(Act::ColorDone));
-                b.y = wr.bottom + b.px(16);
+                let custom = if sel.is_none() { theme::parse_hex(&s.accent) } else { None };
+                b.push(r, Draw::Rainbow(sel.is_none(), custom), Some(Act::Rainbow));
+                b.y += sz + b.px(14);
+                if sh.wheel_open {
+                    let d = b.px(170);
+                    let wr = RECT { left: b.x0 + b.px(14), top: b.y, right: b.x0 + b.px(14) + d, bottom: b.y + d };
+                    b.push(wr, Draw::Wheel, Some(Act::Wheel));
+                    let cx = wr.right + b.px(22);
+                    let cr = (b.x1 - b.px(14)).min(cx + b.px(220));
+                    let lab = RECT { left: cx, top: b.y + b.px(6), right: cr, bottom: b.y + b.px(24) };
+                    b.push(lab, Draw::Text("Brightness".into(), Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
+                    let bar = RECT { left: cx, top: lab.bottom + b.px(6), right: cr, bottom: lab.bottom + b.px(28) };
+                    b.push(bar, Draw::Bright, Some(Act::Bright));
+                    let pv = RECT { left: cx, top: bar.bottom + b.px(16), right: cx + b.px(30), bottom: bar.bottom + b.px(46) };
+                    b.push(pv, Draw::Fill(theme::hsl(sh.hsl.0, sh.hsl.1, sh.hsl.2), b.px(8)), None);
+                    let hr = RECT { left: pv.right + b.px(10), top: pv.top, right: pv.right + b.px(120), bottom: pv.bottom };
+                    b.push(hr, Draw::Box, None);
+                    b.edits.hex = Some(hr);
+                    let done = RECT { left: cx, top: pv.bottom + b.px(18), right: cx + b.px(80), bottom: pv.bottom + b.px(50) };
+                    b.push(done, Draw::Button("Done".into(), true), Some(Act::ColorDone));
+                    b.y = wr.bottom + b.px(16);
+                }
             }
             b.row("Row size", None, Ctl::Seg(Key::Rows, &["Compact", "Comfortable"], if s.compact { 0 } else { 1 }));
             b.row("Striped rows", None, Ctl::Switch(Key::Striped, s.striped));
@@ -1024,7 +1152,10 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             b.card_begin();
             b.key_row("Open and close Quick Search", GLOBAL, &s.hotkey, "Alt+Space", ed);
             b.card_end();
-            b.heading("All shortcuts", false);
+            if !b.searching() {
+                b.heading("All shortcuts", false);
+                b.pending = None;
+            }
             for (group, rows) in SHORTCUT_GROUPS {
                 b.heading(group, true);
                 b.card_begin();
@@ -1037,6 +1168,7 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
                             b.key_row(label, i, combo, default, ed);
                         }
                         KRow::Fixed(label, keys) => b.fixed_row(label, keys, None),
+                        KRow::Switch(label, hint, key) => b.row(label, Some(hint), Ctl::Switch(key, s.del_key)),
                         KRow::Mouse(label, keys, key) => {
                             let on = match key {
                                 Key::MouseOpen => s.mouse_open,
@@ -1053,72 +1185,74 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
         }
         Page::Filters => {
             b.title("Filter bar");
-            let hr = RECT { left: b.x0 + b.px(2), top: b.y - b.px(8), right: b.x1, bottom: b.y + b.px(10) };
-            b.push(hr, Draw::Text("Drag to reorder, or use the arrows.".into(), Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
-            b.y += b.px(18);
-            let draft = sh.types_draft.clone().unwrap_or_else(|| s.types.clone());
-            let n = draft.len();
-            b.card_begin();
-            for (i, (id, on)) in draft.iter().enumerate() {
-                let top = b.row_top();
-                let h = b.px(44);
-                let cy = top + h / 2;
-                let row = RECT { left: b.x0 + b.px(1), top, right: b.x1 - b.px(1), bottom: top + h };
-                b.push(row, Draw::Hover, Some(Act::TypeDrag(i)));
-                if sh.drop_at == Some(i) || (sh.drop_at == Some(n) && i + 1 == n) {
-                    let ly = if sh.drop_at == Some(i) { top } else { top + h - b.px(2) };
-                    let lr = RECT { left: b.x0 + b.px(8), top: ly, right: b.x1 - b.px(8), bottom: ly + b.px(2) };
-                    b.push(lr, Draw::Fill(p.accent, 0), None);
-                }
-                let gr = RECT { left: b.x0 + b.px(12), top, right: b.x0 + b.px(30), bottom: top + h };
-                b.push(gr, Draw::Text("⋮⋮".into(), Font::Small, p.text_faint, DT_CENTER | DT_VCENTER), None);
-                let d = b.px(18);
-                let cr = RECT { left: b.x0 + b.px(38), top: cy - d / 2, right: b.x0 + b.px(38) + d, bottom: cy + d / 2 };
-                let locked = id == "all";
-                b.push(cr, Draw::Check(*on, locked), if locked { None } else { Some(Act::TypeTick(i)) });
-                let label = settings::TYPES.iter().find(|(t, _, _)| t == id).map(|(_, l, _)| *l).unwrap_or("?");
-                let lr = RECT { left: cr.right + b.px(12), top, right: b.x1 - b.px(100), bottom: top + h };
-                b.push(
-                    lr,
-                    Draw::Text(label.into(), Font::Label, if *on { p.text_primary } else { p.text_muted }, DT_LEFT | DT_VCENTER),
-                    None,
-                );
-                let aw = b.px(30);
-                let down = RECT { left: b.x1 - b.px(14) - aw, top: cy - b.px(14), right: b.x1 - b.px(14), bottom: cy + b.px(14) };
-                let up = RECT { left: down.left - b.px(6) - aw, right: down.left - b.px(6), ..down };
-                for (r, dir, t, ok) in [(up, -1, "↑", i > 0), (down, 1, "↓", i + 1 < n)] {
-                    if ok {
-                        b.push(r, Draw::Button(t.into(), false), Some(Act::TypeMove(i, dir)));
-                    } else {
-                        b.push(r, Draw::ButtonOff(t.into()), None);
+            if b.shows("Filter bar order types reorder hide show") {
+                let hr = RECT { left: b.x0 + b.px(2), top: b.y - b.px(8), right: b.x1, bottom: b.y + b.px(10) };
+                b.push(hr, Draw::Text("Drag to reorder, or use the arrows.".into(), Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
+                b.y += b.px(18);
+                let draft = sh.types_draft.clone().unwrap_or_else(|| s.types.clone());
+                let n = draft.len();
+                b.card_begin();
+                for (i, (id, on)) in draft.iter().enumerate() {
+                    let top = b.row_top();
+                    let h = b.px(44);
+                    let cy = top + h / 2;
+                    let row = RECT { left: b.x0 + b.px(1), top, right: b.x1 - b.px(1), bottom: top + h };
+                    b.push(row, Draw::Hover, Some(Act::TypeDrag(i)));
+                    if sh.drop_at == Some(i) || (sh.drop_at == Some(n) && i + 1 == n) {
+                        let ly = if sh.drop_at == Some(i) { top } else { top + h - b.px(2) };
+                        let lr = RECT { left: b.x0 + b.px(8), top: ly, right: b.x1 - b.px(8), bottom: ly + b.px(2) };
+                        b.push(lr, Draw::Fill(p.accent, 0), None);
                     }
+                    let gr = RECT { left: b.x0 + b.px(12), top, right: b.x0 + b.px(30), bottom: top + h };
+                    b.push(gr, Draw::Text("⋮⋮".into(), Font::Small, p.text_faint, DT_CENTER | DT_VCENTER), None);
+                    let d = b.px(18);
+                    let cr = RECT { left: b.x0 + b.px(38), top: cy - d / 2, right: b.x0 + b.px(38) + d, bottom: cy + d / 2 };
+                    let locked = id == "all";
+                    b.push(cr, Draw::Check(*on, locked), if locked { None } else { Some(Act::TypeTick(i)) });
+                    let label = settings::TYPES.iter().find(|(t, _, _)| t == id).map(|(_, l, _)| *l).unwrap_or("?");
+                    let lr = RECT { left: cr.right + b.px(12), top, right: b.x1 - b.px(100), bottom: top + h };
+                    b.push(
+                        lr,
+                        Draw::Text(label.into(), Font::Label, if *on { p.text_primary } else { p.text_muted }, DT_LEFT | DT_VCENTER),
+                        None,
+                    );
+                    let aw = b.px(30);
+                    let down = RECT { left: b.x1 - b.px(14) - aw, top: cy - b.px(14), right: b.x1 - b.px(14), bottom: cy + b.px(14) };
+                    let up = RECT { left: down.left - b.px(6) - aw, right: down.left - b.px(6), ..down };
+                    for (r, dir, t, ok) in [(up, -1, "↑", i > 0), (down, 1, "↓", i + 1 < n)] {
+                        if ok {
+                            b.push(r, Draw::Button(t.into(), false), Some(Act::TypeMove(i, dir)));
+                        } else {
+                            b.push(r, Draw::ButtonOff(t.into()), None);
+                        }
+                    }
+                    b.y = top + h;
                 }
-                b.y = top + h;
+                b.card_end();
+                // Save bar
+                let dirty = sh.types_draft.as_ref().is_some_and(|d| *d != s.types);
+                let bh = b.px(32);
+                let y = b.y - b.px(4);
+                let reset_w = text_w(a.small_font, "Reset to default") + b.px(26);
+                b.push(
+                    RECT { left: b.x0, top: y, right: b.x0 + reset_w, bottom: y + bh },
+                    Draw::Button("Reset to default".into(), false),
+                    Some(Act::TypesReset),
+                );
+                let save_w = text_w(a.small_font, "Save") + b.px(30);
+                let save = RECT { left: b.x1 - save_w, top: y, right: b.x1, bottom: y + bh };
+                if dirty {
+                    b.push(save, Draw::Button("Save".into(), true), Some(Act::TypesSave));
+                    let cw = text_w(a.small_font, "Cancel") + b.px(26);
+                    let cancel = RECT { left: save.left - b.px(6) - cw, top: y, right: save.left - b.px(6), bottom: y + bh };
+                    b.push(cancel, Draw::Button("Cancel".into(), false), Some(Act::TypesCancel));
+                    let ur = RECT { left: b.x0 + reset_w + b.px(10), top: y, right: cancel.left - b.px(10), bottom: y + bh };
+                    b.push(ur, Draw::Text("Unsaved changes".into(), Font::Small, p.accent_text, DT_RIGHT | DT_VCENTER), None);
+                } else {
+                    b.push(save, Draw::ButtonOff("Save".into()), None);
+                }
+                b.y = y + bh + b.px(16);
             }
-            b.card_end();
-            // Save bar
-            let dirty = sh.types_draft.as_ref().is_some_and(|d| *d != s.types);
-            let bh = b.px(32);
-            let y = b.y - b.px(4);
-            let reset_w = text_w(a.small_font, "Reset to default") + b.px(26);
-            b.push(
-                RECT { left: b.x0, top: y, right: b.x0 + reset_w, bottom: y + bh },
-                Draw::Button("Reset to default".into(), false),
-                Some(Act::TypesReset),
-            );
-            let save_w = text_w(a.small_font, "Save") + b.px(30);
-            let save = RECT { left: b.x1 - save_w, top: y, right: b.x1, bottom: y + bh };
-            if dirty {
-                b.push(save, Draw::Button("Save".into(), true), Some(Act::TypesSave));
-                let cw = text_w(a.small_font, "Cancel") + b.px(26);
-                let cancel = RECT { left: save.left - b.px(6) - cw, top: y, right: save.left - b.px(6), bottom: y + bh };
-                b.push(cancel, Draw::Button("Cancel".into(), false), Some(Act::TypesCancel));
-                let ur = RECT { left: b.x0 + reset_w + b.px(10), top: y, right: cancel.left - b.px(10), bottom: y + bh };
-                b.push(ur, Draw::Text("Unsaved changes".into(), Font::Small, p.accent_text, DT_RIGHT | DT_VCENTER), None);
-            } else {
-                b.push(save, Draw::ButtonOff("Save".into()), None);
-            }
-            b.y = y + bh + b.px(16);
             b.card_begin();
             b.row("Counts on type filters", None, Ctl::Switch(Key::Counts, s.type_counts));
             b.card_end();
@@ -1128,56 +1262,58 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             b.card_begin();
             b.row("Allow small typos", Some("“ntoepad” still finds Notepad."), Ctl::Switch(Key::Fuzzy, s.fuzzy));
             b.row("Include hidden and system files", None, Ctl::Switch(Key::Hidden, s.hidden));
-            b.row_label("Never show results from");
-            // Add box on top, so new folders appear right under it.
-            let rh = b.px(32);
-            let add_w = text_w(a.small_font, "Add") + b.px(28);
-            let browse_w = text_w(a.small_font, "Browse…") + b.px(26);
-            let right = b.x1 - b.px(14);
-            let add = RECT { left: right - add_w, top: b.y, right, bottom: b.y + rh };
-            let browse = RECT { left: add.left - b.px(6) - browse_w, top: b.y, right: add.left - b.px(6), bottom: b.y + rh };
-            b.push(add, Draw::Button("Add".into(), true), Some(Act::ExAdd));
-            b.push(browse, Draw::Button("Browse…".into(), false), Some(Act::ExBrowse));
-            let er = RECT { left: b.x0 + b.px(14), top: b.y, right: browse.left - b.px(6), bottom: b.y + rh };
-            b.push(er, Draw::Box, None);
-            b.edits.exclude = Some(er);
-            b.y += rh + b.px(10);
-            let mut rows: Vec<(String, String, bool)> =
-                s.excludes_added.iter().rev().map(|f| (f.clone(), "Added by you".to_owned(), true)).collect();
-            for (f, why) in settings::EXCLUDE_DEFAULTS {
-                let on = !s.excludes_off.iter().any(|o| o.eq_ignore_ascii_case(f));
-                rows.push((f.to_owned(), if on { why.to_owned() } else { "Not hidden".to_owned() }, on));
-            }
-            let list_top = b.y;
-            for (i, (f, why, on)) in rows.into_iter().enumerate() {
-                let top = b.y;
-                let rh = b.px(46);
-                if i > 0 {
-                    let r = RECT { left: b.x0 + b.px(14), top, right: b.x1 - b.px(14), bottom: top + 1 };
-                    b.push(r, Draw::Line, None);
+            if b.shows("Never show results from exclude hide folders") {
+                b.row_label("Never show results from");
+                // Add box on top, so new folders appear right under it.
+                let rh = b.px(32);
+                let add_w = text_w(a.small_font, "Add") + b.px(28);
+                let browse_w = text_w(a.small_font, "Browse…") + b.px(26);
+                let right = b.x1 - b.px(14);
+                let add = RECT { left: right - add_w, top: b.y, right, bottom: b.y + rh };
+                let browse = RECT { left: add.left - b.px(6) - browse_w, top: b.y, right: add.left - b.px(6), bottom: b.y + rh };
+                b.push(add, Draw::Button("Add".into(), true), Some(Act::ExAdd));
+                b.push(browse, Draw::Button("Browse…".into(), false), Some(Act::ExBrowse));
+                let er = RECT { left: b.x0 + b.px(14), top: b.y, right: browse.left - b.px(6), bottom: b.y + rh };
+                b.push(er, Draw::Box, None);
+                b.edits.exclude = Some(er);
+                b.y += rh + b.px(10);
+                let mut rows: Vec<(String, String, bool)> =
+                    s.excludes_added.iter().rev().map(|f| (f.clone(), "Added by you".to_owned(), true)).collect();
+                for (f, why) in settings::EXCLUDE_DEFAULTS {
+                    let on = !s.excludes_off.iter().any(|o| o.eq_ignore_ascii_case(f));
+                    rows.push((f.to_owned(), if on { why.to_owned() } else { "Not hidden".to_owned() }, on));
                 }
-                let fg = if on { p.text_primary } else { p.text_faint };
-                let ic = RECT { left: b.x0 + b.px(22), top, right: b.x0 + b.px(42), bottom: top + rh };
-                b.push(ic, Draw::Glyph('\u{E8B7}', Font::Icon, if on { p.text_muted } else { p.text_faint }), None);
-                let btn_text = if on { "Remove" } else { "Add back" };
-                let bw = text_w(a.small_font, btn_text) + b.px(24);
-                let br = RECT {
-                    left: b.x1 - b.px(22) - bw,
-                    top: top + (rh - b.px(28)) / 2,
-                    right: b.x1 - b.px(22),
-                    bottom: top + (rh + b.px(28)) / 2,
-                };
-                let act = if on { Act::ExRemove(f.clone()) } else { Act::ExAddBack(f.clone()) };
-                b.push(br, Draw::Button(btn_text.into(), false), Some(act));
-                let tl = ic.right + b.px(10);
-                let pr = RECT { left: tl, top: top + b.px(6), right: br.left - b.px(10), bottom: top + b.px(25) };
-                b.push(pr, Draw::Text(f, Font::Label, fg, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS), None);
-                let wr = RECT { left: tl, top: pr.bottom, right: br.left - b.px(10), bottom: pr.bottom + b.px(16) };
-                b.push(wr, Draw::Text(why, Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
-                b.y = top + rh;
+                let list_top = b.y;
+                for (i, (f, why, on)) in rows.into_iter().enumerate() {
+                    let top = b.y;
+                    let rh = b.px(46);
+                    if i > 0 {
+                        let r = RECT { left: b.x0 + b.px(14), top, right: b.x1 - b.px(14), bottom: top + 1 };
+                        b.push(r, Draw::Line, None);
+                    }
+                    let fg = if on { p.text_primary } else { p.text_faint };
+                    let ic = RECT { left: b.x0 + b.px(22), top, right: b.x0 + b.px(42), bottom: top + rh };
+                    b.push(ic, Draw::Glyph('\u{E8B7}', Font::Icon, if on { p.text_muted } else { p.text_faint }), None);
+                    let btn_text = if on { "Remove" } else { "Add back" };
+                    let bw = text_w(a.small_font, btn_text) + b.px(24);
+                    let br = RECT {
+                        left: b.x1 - b.px(22) - bw,
+                        top: top + (rh - b.px(28)) / 2,
+                        right: b.x1 - b.px(22),
+                        bottom: top + (rh + b.px(28)) / 2,
+                    };
+                    let act = if on { Act::ExRemove(f.clone()) } else { Act::ExAddBack(f.clone()) };
+                    b.push(br, Draw::Button(btn_text.into(), false), Some(act));
+                    let tl = ic.right + b.px(10);
+                    let pr = RECT { left: tl, top: top + b.px(6), right: br.left - b.px(10), bottom: top + b.px(25) };
+                    b.push(pr, Draw::Text(f, Font::Label, fg, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS), None);
+                    let wr = RECT { left: tl, top: pr.bottom, right: br.left - b.px(10), bottom: pr.bottom + b.px(16) };
+                    b.push(wr, Draw::Text(why, Font::Hint, p.text_muted, DT_LEFT | DT_VCENTER), None);
+                    b.y = top + rh;
+                }
+                let _ = list_top;
+                b.y += b.px(8);
             }
-            let _ = list_top;
-            b.y += b.px(8);
             b.card_end();
         }
         Page::General => {
@@ -1188,6 +1324,7 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
                 let preset = KEEP_PRESETS.iter().find(|(k, _)| *k == s.keep_filter).map(|(_, l)| *l);
                 b.row("Keep the last type filter", None, Ctl::Dropdown(Act::KeepMenu, preset.unwrap_or("Custom…").to_owned()));
                 if preset.is_none()
+                    && b.shows("Keep the last type filter custom time")
                     && let KeepFilter::Minutes(m) = s.keep_filter
                 {
                     let (_, unit) = split_minutes(m);
@@ -1222,15 +1359,17 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             b.card_begin();
             b.row("Sounds", None, Ctl::Switch(Key::Sound, s.sound));
             if s.sound {
-                let top = b.row_top();
-                let h = b.px(48);
-                let l = RECT { left: b.x0 + b.px(14), top, right: b.x0 + b.px(200), bottom: top + h };
-                b.push(l, Draw::Text("Volume".into(), Font::Label, p.text_primary, DT_LEFT | DT_VCENTER), None);
-                let right = b.x1 - b.px(14);
-                let cy = top + h / 2;
-                let sr = RECT { left: right - b.px(220), top: cy - b.px(11), right, bottom: cy + b.px(11) };
-                b.push(sr, Draw::Slider((s.volume.clamp(10, 100) - 10) as f32 / 90.0), Some(Act::Volume));
-                b.y = top + h;
+                if b.shows("Volume sound") {
+                    let top = b.row_top();
+                    let h = b.px(48);
+                    let l = RECT { left: b.x0 + b.px(14), top, right: b.x0 + b.px(200), bottom: top + h };
+                    b.push(l, Draw::Text("Volume".into(), Font::Label, p.text_primary, DT_LEFT | DT_VCENTER), None);
+                    let right = b.x1 - b.px(14);
+                    let cy = top + h / 2;
+                    let sr = RECT { left: right - b.px(220), top: cy - b.px(11), right, bottom: cy + b.px(11) };
+                    b.push(sr, Draw::Slider((s.volume.clamp(10, 100) - 10) as f32 / 90.0), Some(Act::Volume));
+                    b.y = top + h;
+                }
                 b.row("Sound when hovering", None, Ctl::Switch(Key::SoundHover, s.sound_hover));
             }
             b.card_end();
@@ -1251,11 +1390,6 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             b.card_end();
         }
     }
-    let content_bottom = b.y + sh.scroll + px(dpi, 24);
-    let max_scroll = (content_bottom - h).max(0);
-    let edits = b.edits;
-    items.extend(b.items);
-    (items, edits, pane, max_scroll)
 }
 
 // ---- Painting ---------------------------------------------------------------------------
@@ -1273,7 +1407,9 @@ fn font_of(a: &App, f: Font) -> HFONT {
 }
 
 /// Paints a hue/saturation disc (lightness `l`) into `r`, outside the circle in `bg`.
-unsafe fn paint_wheel(hdc: HDC, r: RECT, l: f32, bg: COLORREF, conic: bool) {
+/// With `swatch` (a corner radius) it paints a rainbow rounded square instead, like the accent swatches.
+unsafe fn paint_wheel(hdc: HDC, r: RECT, l: f32, bg: COLORREF, swatch: Option<f32>) {
+    let conic = swatch.is_some();
     let w = r.right - r.left;
     let h = r.bottom - r.top;
     if w <= 0 || h <= 0 {
@@ -1288,7 +1424,16 @@ unsafe fn paint_wheel(hdc: HDC, r: RECT, l: f32, bg: COLORREF, conic: bool) {
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
             let d = (dx * dx + dy * dy).sqrt();
-            let c = if !conic && d > rad {
+            let outside = match swatch {
+                // Distance past the rounded corner's centre, on each axis.
+                Some(rc) => {
+                    let qx = (dx.abs() - (cx - rc)).max(0.0);
+                    let qy = (dy.abs() - (cy - rc)).max(0.0);
+                    qx * qx + qy * qy > rc * rc
+                }
+                None => d > rad,
+            };
+            let c = if outside {
                 bgc
             } else {
                 let hue = (dy.atan2(dx).to_degrees() + 360.0) % 360.0;
@@ -1370,9 +1515,12 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
                 Draw::Text(t, f, c, flags) => draw_label(mem, t, r, font(*f), *c, *flags),
                 Draw::Nav(t, on) => {
                     if *on {
+                        // Grey fill with a full-height accent bar, rounded with the row's left corners.
                         theme::fill_round_rect(mem, &r, px(dpi, 8), p.bg_active, None);
-                        let bar = RECT { left: r.left, top: r.top + px(dpi, 6), right: r.left + px(dpi, 3), bottom: r.bottom - px(dpi, 6) };
-                        theme::fill_rect_color(mem, &bar, p.accent);
+                        let saved = windows::Win32::Graphics::Gdi::SaveDC(mem);
+                        let _ = IntersectClipRect(mem, r.left, r.top, r.left + px(dpi, 4), r.bottom);
+                        theme::fill_round_rect(mem, &r, px(dpi, 8), p.accent, None);
+                        let _ = windows::Win32::Graphics::Gdi::RestoreDC(mem, saved);
                     } else if hov {
                         theme::fill_round_rect(mem, &r, px(dpi, 8), p.bg_elev, None);
                     }
@@ -1436,8 +1584,16 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
                             bottom: r.bottom + px(dpi, 3),
                         };
                         theme::fill_round_rect(mem, &ring, px(dpi, 11), if *on { p.text_primary } else { p.text_faint }, None);
+                        let gap = RECT {
+                            left: r.left - px(dpi, 1),
+                            top: r.top - px(dpi, 1),
+                            right: r.right + px(dpi, 1),
+                            bottom: r.bottom + px(dpi, 1),
+                        };
+                        theme::fill_round_rect(mem, &gap, px(dpi, 9), p.bg_card, None);
                     }
-                    paint_wheel(mem, r, 58.0, p.bg_card, true);
+                    // Same corners as the other swatches (RoundRect's 8 px ellipse = 4 px radius).
+                    paint_wheel(mem, r, 58.0, p.bg_card, Some(px(dpi, 8) as f32 / 2.0));
                     if let Some(c) = custom {
                         let d = px(dpi, 12);
                         let cx = (r.left + r.right) / 2;
@@ -1447,7 +1603,7 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
                     }
                 }
                 Draw::Wheel => {
-                    paint_wheel(mem, r, hsl.2, p.bg_card, false);
+                    paint_wheel(mem, r, hsl.2, p.bg_card, None);
                     let rad = ((r.right - r.left) / 2) as f32;
                     let ang = hsl.0.to_radians();
                     let dist = hsl.1 / 100.0 * rad;
@@ -1564,18 +1720,18 @@ unsafe fn paint_sheet(hwnd: HWND, hdc: HDC) {
         let _ = DeleteDC(mem);
     }
     // Text boxes follow the layout.
-    let Some((ex, hex, min, font, new_font)) = with(|a| {
+    let Some((ex, hex, min, find, font, new_font)) = with(|a| {
         a.sheet.items = items;
         a.sheet.max_scroll = max_scroll;
         a.sheet.pane = pane;
         let new_font = a.sheet.edit_font != a.small_font;
         a.sheet.edit_font = a.small_font;
-        (a.sheet.ex_edit, a.sheet.hex_edit, a.sheet.min_edit, a.small_font, new_font)
+        (a.sheet.ex_edit, a.sheet.hex_edit, a.sheet.min_edit, a.sheet.find_edit, a.small_font, new_font)
     }) else {
         return;
     };
     let eh = text_h(font);
-    for (h, r) in [(ex, edits.exclude), (hex, edits.hex), (min, edits.minutes)] {
+    for (h, r) in [(ex, edits.exclude), (hex, edits.hex), (min, edits.minutes), (find, edits.find)] {
         if new_font {
             send(h, WM_SETFONT, font.0 as usize, 0);
         }
@@ -1783,11 +1939,39 @@ fn act(main: HWND, a: Act, pt: POINT) {
     }
 }
 
+/// Empties the "Search settings" box (picking a page shows that page again).
+fn clear_find() {
+    if let Some((h, had)) = with(|a| (a.sheet.find_edit, !a.sheet.query.is_empty())) {
+        with(|a| a.sheet.query.clear());
+        if had {
+            unsafe {
+                let _ = SetWindowTextW(h, PCWSTR::null());
+            }
+        }
+    }
+}
+
+/// Ctrl+F, or typing anywhere in Settings: into the "Search settings" box.
+fn focus_find(ch: Option<usize>) {
+    let Some(h) = with(|a| a.sheet.find_edit) else { return };
+    unsafe {
+        let _ = SetFocus(Some(h));
+        let len = GetWindowTextLengthW(h);
+        if let Some(c) = ch {
+            send(h, EM_SETSEL, len as usize, len as isize);
+            send(h, WM_CHAR, c, 0);
+        } else {
+            send(h, EM_SETSEL, 0, -1);
+        }
+    }
+}
+
 fn act_now(main: HWND, act: Act, pt: POINT) {
     match act {
         Act::Back => set_open(main, false),
         Act::Page(pg) => {
             end_edit(main);
+            clear_find();
             with(|a| {
                 a.sheet.types_draft = None;
                 a.sheet.page = pg;
@@ -1832,6 +2016,7 @@ fn act_now(main: HWND, act: Act, pt: POINT) {
                 Key::MouseCopy => s.mouse_copy = !s.mouse_copy,
                 Key::Sound => s.sound = !s.sound,
                 Key::SoundHover => s.sound_hover = !s.sound_hover,
+                Key::DeleteWorks => s.del_key = !s.del_key,
                 _ => {}
             });
             if key == Key::StartTray && settings::autostart_enabled() {
@@ -2420,13 +2605,37 @@ unsafe extern "system" fn sheet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 escape(main);
                 return LRESULT(0);
             }
+            WM_KEYDOWN if wp.0 as u16 == b'F' as u16 && key_down(VK_CONTROL) => {
+                focus_find(None);
+                return LRESULT(0);
+            }
             WM_KEYDOWN if nav_key(main, wp.0 as u16) => return LRESULT(0),
             WM_CHAR if matches!(wp.0, 0x09 | 0x20 | 0x0D) => return LRESULT(0),
+            // Typing in Settings searches them.
+            WM_CHAR if wp.0 > 0x20 && wp.0 != 0x7F && !key_down(VK_CONTROL) => {
+                focus_find(Some(wp.0));
+                return LRESULT(0);
+            }
             WM_COMMAND => {
                 let id = loword(wp.0) as usize;
                 if hiword(wp.0) == EN_CHANGE {
-                    let Some((hex, min)) = with(|a| (a.sheet.hex_edit, a.sheet.min_edit)) else { return LRESULT(0) };
-                    if id == ID_HEX_EDIT && GetFocus() == hex {
+                    let Some((hex, min, find)) = with(|a| (a.sheet.hex_edit, a.sheet.min_edit, a.sheet.find_edit)) else {
+                        return LRESULT(0);
+                    };
+                    if id == ID_FIND_EDIT {
+                        let q = edit_text(find);
+                        if with(|a| {
+                            let changed = a.sheet.query != q;
+                            a.sheet.query = q;
+                            a.sheet.scroll = 0;
+                            a.sheet.focus = None;
+                            changed
+                        })
+                        .unwrap_or(false)
+                        {
+                            redraw();
+                        }
+                    } else if id == ID_HEX_EDIT && GetFocus() == hex {
                         if let Some(c) = theme::parse_hex(&edit_text(hex)) {
                             let hsl = theme::to_hsl(c);
                             with(|a| a.sheet.hsl = hsl);
@@ -2486,7 +2695,12 @@ unsafe extern "system" fn sheet_edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
             if key == VK_ESCAPE.0 || key == 0x1B {
                 if msg == WM_KEYDOWN {
-                    escape(main);
+                    // Esc in "Search settings" clears it first.
+                    if GetDlgCtrlID(h) as usize == ID_FIND_EDIT && GetWindowTextLengthW(h) > 0 {
+                        let _ = SetWindowTextW(h, PCWSTR::null());
+                    } else {
+                        escape(main);
+                    }
                 }
                 return LRESULT(0);
             }

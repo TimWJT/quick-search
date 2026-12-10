@@ -4,14 +4,16 @@
 
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::System::Com::IDataObject;
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IContextMenu3, ILCreateFromPathW,
-    ILFree, IShellFolder, SHBindToParent, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHOP_FILEPATH, SHObjectProperties,
-    SHOpenFolderAndSelectItems, ShellExecuteW,
+    ILFree, IShellFolder, SHBindToParent, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHOP_FILEPATH,
+    SHObjectProperties, SHOpenFolderAndSelectItems, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
@@ -287,5 +289,208 @@ pub fn forward_menu_message(msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
         }
         None
+    })
+}
+
+// ---- Copy, paste, duplicate, delete ------------------------------------------------------
+
+/// A movable global block holding `bytes`, for the clipboard (`None` if Windows is out of memory).
+fn global_bytes(bytes: &[u8]) -> Option<HANDLE> {
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).ok()?;
+        let dst = GlobalLock(mem) as *mut u8;
+        if dst.is_null() {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(mem));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let _ = GlobalUnlock(mem);
+        Some(HANDLE(mem.0))
+    }
+}
+
+fn u16_bytes(w: &[u16]) -> Vec<u8> {
+    w.iter().flat_map(|c| c.to_le_bytes()).collect()
+}
+
+/// Puts files on the clipboard the way Explorer's Copy does, so Ctrl+V in Explorer (or here)
+/// pastes them, plus their paths as text for pasting into a text box.
+pub fn copy_files(hwnd: HWND, paths: &[&[u8]]) -> bool {
+    use windows::Win32::UI::Shell::DROPFILES;
+    if paths.is_empty() {
+        return false;
+    }
+    // CF_HDROP: a DROPFILES header, then each path with its 0, then one more 0.
+    let header = std::mem::size_of::<DROPFILES>();
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend_from_slice(&wide_wtf8(p)); // ends in 0
+    }
+    list.push(0);
+    let df = DROPFILES { pFiles: header as u32, pt: POINT::default(), fNC: false.into(), fWide: true.into() };
+    let mut drop = unsafe { std::slice::from_raw_parts(&df as *const DROPFILES as *const u8, header) }.to_vec();
+    drop.extend(u16_bytes(&list));
+    let text: Vec<String> = paths.iter().map(|p| quicksearch_proto::wtf8::to_string_lossy(p).into_owned()).collect();
+    let text = u16_bytes(&wide(&text.join("\r\n")));
+    let effect = DROPEFFECT_COPY.0.to_le_bytes().to_vec();
+    unsafe {
+        let pref = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let mut ok = true;
+        for (fmt, bytes) in [(CF_HDROP.0 as u32, drop), (CF_UNICODETEXT.0 as u32, text), (pref, effect)] {
+            if fmt == 0 {
+                continue;
+            }
+            match global_bytes(&bytes) {
+                Some(h) => {
+                    if SetClipboardData(fmt, Some(h)).is_err() {
+                        let _ = windows::Win32::Foundation::GlobalFree(Some(windows::Win32::Foundation::HGLOBAL(h.0)));
+                        ok = false;
+                    }
+                }
+                None => ok = false,
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Files on the clipboard (copied in Explorer or here), and whether they were cut (Ctrl+X)
+/// rather than copied. Empty when the clipboard holds no files.
+pub fn clipboard_files(hwnd: HWND) -> (Vec<Vec<u16>>, bool) {
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let mut out = Vec::new();
+    let mut cut = false;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() || OpenClipboard(Some(hwnd)).is_err() {
+            return (out, false);
+        }
+        if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+            let hdrop = HDROP(h.0);
+            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..n.min(10_000) {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                buf.truncate(len);
+                out.push(buf);
+            }
+        }
+        let pref = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if pref != 0
+            && let Ok(h) = GetClipboardData(pref)
+        {
+            let mem = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u32;
+            if !p.is_null() {
+                cut = *p & DROPEFFECT_MOVE.0 != 0 && *p & DROPEFFECT_COPY.0 == 0;
+                let _ = GlobalUnlock(mem);
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    (out, cut)
+}
+
+/// Whether the clipboard holds files (from Explorer's Copy or ours).
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
+/// What a file operation did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileOp {
+    Done,
+    /// The user cancelled Windows' dialog (or Windows skipped some items).
+    Cancelled,
+    Failed,
+}
+
+fn shell_item(path: &[u16]) -> Option<windows::Win32::UI::Shell::IShellItem> {
+    let mut z = path.to_vec();
+    if z.last() != Some(&0) {
+        z.push(0);
+    }
+    unsafe { SHCreateItemFromParsingName(PCWSTR(z.as_ptr()), None).ok() }
+}
+
+/// Runs one IFileOperation with Windows' own progress, conflict and error dialogs, adding it
+/// to Explorer's undo (Ctrl+Z in Explorer puts it back).
+fn file_op(
+    hwnd: HWND,
+    flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
+    queue: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> bool,
+) -> FileOp {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOFX_ADDUNDORECORD, FileOperation, IFileOperation};
+    unsafe {
+        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else {
+            return FileOp::Failed;
+        };
+        let _ = op.SetOwnerWindow(hwnd);
+        if op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD).is_err() || !queue(&op) {
+            return FileOp::Failed;
+        }
+        if op.PerformOperations().is_err() {
+            return if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) { FileOp::Cancelled } else { FileOp::Failed };
+        }
+        if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) { FileOp::Cancelled } else { FileOp::Done }
+    }
+}
+
+/// Copies (or, for files that were cut, moves) `sources` into folder `dest`. A name that's
+/// taken gets " - Copy" like in Explorer, so nothing is ever replaced.
+pub fn paste_into(hwnd: HWND, sources: &[Vec<u16>], dest: &[u16], cut: bool) -> FileOp {
+    use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
+    let Some(folder) = shell_item(dest) else { return FileOp::Failed };
+    file_op(hwnd, FOF_RENAMEONCOLLISION, |op| {
+        let mut any = false;
+        for s in sources {
+            if let Some(item) = shell_item(s) {
+                let r = unsafe {
+                    if cut { op.MoveItem(&item, &folder, PCWSTR::null(), None) } else { op.CopyItem(&item, &folder, PCWSTR::null(), None) }
+                };
+                any |= r.is_ok();
+            }
+        }
+        any
+    })
+}
+
+/// Makes a copy of each item next to it ("Report - Copy.pdf").
+pub fn duplicate(hwnd: HWND, paths: &[&[u8]]) -> FileOp {
+    use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
+    file_op(hwnd, FOF_RENAMEONCOLLISION, |op| {
+        let mut any = false;
+        for p in paths {
+            let w = wide_wtf8(p);
+            let path = std::path::PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+                &w[..w.len().saturating_sub(1)],
+            ));
+            let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { continue };
+            let pw: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(parent.as_os_str()).collect();
+            if let (Some(item), Some(folder)) = (shell_item(&w), shell_item(&pw)) {
+                any |= unsafe { op.CopyItem(&item, &folder, PCWSTR::null(), None) }.is_ok();
+            }
+        }
+        any
+    })
+}
+
+/// Moves the items to the Recycle Bin (Windows asks first only if you set it to).
+pub fn recycle(hwnd: HWND, paths: &[&[u8]]) -> FileOp {
+    use windows::Win32::UI::Shell::FOFX_RECYCLEONDELETE;
+    file_op(hwnd, FOFX_RECYCLEONDELETE, |op| {
+        let mut any = false;
+        for p in paths {
+            if let Some(item) = shell_item(&wide_wtf8(p)) {
+                any |= unsafe { op.DeleteItem(&item, None) }.is_ok();
+            }
+        }
+        any
     })
 }

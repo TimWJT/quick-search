@@ -41,12 +41,15 @@ pub const EXCLUDE_DEFAULTS: [(&str, &str); 9] = [
 ];
 
 /// Shortcuts that can be changed: (id in window.ini, what it does, default).
-pub const ACTIONS: [(&str, &str, &str); 10] = [
+pub const ACTIONS: [(&str, &str, &str); 13] = [
     ("open", "Open", "Enter"),
     ("reveal", "Show in folder", "Ctrl+Enter"),
     ("term", "Open terminal here", "Ctrl+Shift+T"),
     ("props", "Properties", "Alt+Enter"),
-    ("copy", "Copy full path", "Ctrl+C"),
+    ("copy", "Copy (files and full path)", "Ctrl+C"),
+    ("paste", "Paste files next to the selected one", "Ctrl+V"),
+    ("dup", "Duplicate", "Alt+Shift+D"),
+    ("delete", "Move to Recycle Bin", "Delete"),
     ("copydir", "Copy folder path", "Ctrl+Shift+C"),
     ("copyname", "Copy file name", "Ctrl+Shift+N"),
     ("focus", "Go to search box", "Ctrl+L"),
@@ -153,9 +156,21 @@ pub struct Settings {
     /// 10–100.
     pub volume: u32,
     pub sound_hover: bool,
+    /// The Delete key (Settings > Shortcut) moves the selected items to the Recycle Bin.
+    pub del_key: bool,
+    /// Width of the Name column, in percent of the list (the Folder column gets the rest).
+    pub name_pct: u32,
+    /// Width of the preview pane, in percent of the window.
+    pub preview_pct: u32,
 }
 
 pub const ZOOM_MIN: u32 = 70;
+pub const NAME_PCT_DEFAULT: u32 = 34;
+pub const NAME_PCT_MIN: u32 = 12;
+pub const NAME_PCT_MAX: u32 = 75;
+pub const PREVIEW_PCT_DEFAULT: u32 = 30;
+pub const PREVIEW_PCT_MIN: u32 = 15;
+pub const PREVIEW_PCT_MAX: u32 = 60;
 pub const ZOOM_MAX: u32 = 200;
 /// The size a new install starts at (and Ctrl+0 goes back to).
 pub const ZOOM_DEFAULT: u32 = 130;
@@ -196,6 +211,9 @@ impl Default for Settings {
             sound: true,
             volume: 60,
             sound_hover: true,
+            del_key: true,
+            name_pct: NAME_PCT_DEFAULT,
+            preview_pct: PREVIEW_PCT_DEFAULT,
         }
     }
 }
@@ -290,6 +308,17 @@ impl Settings {
                     }
                 }
                 "soundhover" => s.sound_hover = on,
+                "delkey" => s.del_key = on,
+                "namecol" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.name_pct = n.clamp(NAME_PCT_MIN, NAME_PCT_MAX);
+                    }
+                }
+                "previewcol" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.preview_pct = n.clamp(PREVIEW_PCT_MIN, PREVIEW_PCT_MAX);
+                    }
+                }
                 k if k.starts_with("key.") => {
                     if let Some(i) = ACTIONS.iter().position(|(id, _, _)| *id == &k[4..])
                         && let Some(c) = parse_combo(v)
@@ -376,6 +405,9 @@ impl Settings {
         kv("sound", b(self.sound));
         kv("volume", &self.volume.to_string());
         kv("soundhover", b(self.sound_hover));
+        kv("delkey", b(self.del_key));
+        kv("namecol", &self.name_pct.to_string());
+        kv("previewcol", &self.preview_pct.to_string());
         for (i, (id, _, d)) in ACTIONS.iter().enumerate() {
             if let Some(k) = self.keys.get(i)
                 && k != d
