@@ -122,7 +122,7 @@ jobs:
           body: |
             ## ⬇️ [Download Quick Search for Windows](https://github.com/TimWJT/quick-search/releases/download/${{ github.ref_name }}/QuickSearch-${{ needs.build.outputs.version }}-setup.exe)
 
-            **Recommended for most people.** Download, run the installer (admin permission is needed to install the read-only indexing service), and press **Ctrl+Alt+F** to search.
+            **Recommended for most people.** Download, run the installer (admin permission is needed to install the read-only indexing service), and press **Alt+Space** to search.
             Already installed? Right-click the tray icon and choose **Check for updates** (or wait for the automatic notification).
 
             **First launch:** the installer isn't code-signed, so Windows may say "Windows protected your PC".

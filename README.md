@@ -13,7 +13,7 @@ Quick Search indexes every file, folder, hard link, size, and timestamp straight
 | `quicksearch-client` | Shared pipe client, per-user frecency table (`%LOCALAPPDATA%\QuickSearch\frecency.tsv`), client-side pin confirmation |
 | `quicksearch-service` | `quicksearch-service.exe` — LocalSystem Windows service, secured named pipe (`\\.\pipe\QuickSearch`), `--install` / `--uninstall` |
 | `qs` | `qs.exe` — fast unelevated CLI for terminal & script searches |
-| `quicksearch-ui` | `quicksearch.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Ctrl+Alt+F`), Explorer context menu & drag-out |
+| `quicksearch-ui` | `quicksearch.exe` — native Win32 search window (`LVS_OWNERDATA` virtual list), preview pane, system tray, global hotkey (`Alt+Space`), Settings screen, Explorer context menu & drag-out |
 
 ## Install
 
@@ -49,12 +49,14 @@ To uninstall (admin PowerShell):
 
 Launch `C:\Program Files\QuickSearch\quicksearch.exe` (or `--tray` to start minimized to the tray).
 
-- **Global hotkey:** `Ctrl+Alt+F` (Claude's desktop app takes `Ctrl+Alt+Space`; change it with `hotkey=` in `%LOCALAPPDATA%\QuickSearch\window.ini`, e.g. `hotkey=Alt+Space`; note that plain `Alt+Space` takes over Windows' own window menu in every app while Quick Search runs)
-- **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` · **Open terminal here:** `Ctrl+Shift+T` · **Properties:** `Alt+Enter` · **Quick-open #1–#9:** `Ctrl+1`..`Ctrl+9` (or `Alt+1`..`Alt+9`)
-- **Copy:** `Ctrl+C` (full path) · `Ctrl+Shift+C` (folder path) · `Ctrl+Shift+N` (file name) · **Select all:** `Ctrl+A`
-- **Navigation (browser-style):** `Alt+D` / `Ctrl+L` / `Ctrl+F` / `Ctrl+K` / `F4` / `/` (focus search box & select all) · `Tab` / `Shift+Tab` (switch box ↔ results) · `Ctrl+P` / `Alt+P` (toggle preview) · `F1` (shortcuts & filters cheatsheet) · `Esc` (clear search, press again to hide) · `Ctrl+W` (hide to tray)
-- **Right-click:** Explorer's native context menu with *Open folder location*, *Open terminal here*, *Copy full path*, and *Copy folder path* on top; drag-and-drop directly into Explorer or other apps.
-- **Tray menu:** Show, Start with Windows (`HKCU\...\Run`), Edit settings, Shortcuts & filters, Check for updates, Exit.
+- **Global hotkey:** `Alt+Space` opens and closes the window (falls back to `Ctrl+Alt+F`, then `Ctrl+Alt+Space`, if another app owns it). Change it in **Settings → Shortcut**.
+- **Settings** (⚙, `Ctrl+,` or the tray menu): theme (dark, light, match Windows) and accent colour, row size, preview pane, columns, the type filter bar (order, which types show), folders never shown in results, typo tolerance, hidden files, startup and tray options, sounds, and every keyboard shortcut.
+- **Type filters:** All, Images, Files, Folders, Documents, Code, Video (plus Audio, Archives, Apps if turned on), with result counts; `Alt+1`..`Alt+9`. The **Filter** button adds Modified and Size filters.
+- **Open:** `Enter` (or double-click) · **Show in folder:** `Ctrl+Enter` (or right-click) · **Open terminal here:** `Ctrl+Shift+T` · **Properties:** `Alt+Enter` · **Open result #1–#9:** `Ctrl+1`..`Ctrl+9`
+- **Copy:** `Ctrl+C` (full path, or double-click the folder) · `Ctrl+Shift+C` (folder path) · `Ctrl+Shift+N` (file name)
+- **Moving around:** `Ctrl+L` (search box) · `Ctrl+Tab` / `Ctrl+Shift+Tab` (next / previous result) · `Space` (show / hide preview) · `↑` / `↓` in an empty box (past searches) · `Esc` (clear search, then filters, then hide)
+- **Undo / redo:** `Ctrl+Z` / `Ctrl+Y` for the search, filters and settings · **Size:** `Ctrl+plus` / `Ctrl+minus` / `Ctrl+0`
+- **Shift+right-click:** Explorer's own menu; drag rows into Explorer or other apps.
 
 ### Command Line (`qs.exe`)
 
