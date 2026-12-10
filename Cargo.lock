@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "qs"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "quicksearch-client",
  "quicksearch-core",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "quicksearch-client"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "quicksearch-proto",
  "windows-sys",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "quicksearch-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "memchr",
  "nucleo-matcher",
@@ -100,11 +100,11 @@ dependencies = [
 
 [[package]]
 name = "quicksearch-proto"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "quicksearch-service"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "quicksearch-core",
  "quicksearch-proto",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "quicksearch-ui"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "quicksearch-client",
  "quicksearch-proto",
