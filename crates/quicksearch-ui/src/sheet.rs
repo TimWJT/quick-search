@@ -1215,11 +1215,7 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
             }
             b.row("Hide when I click away", None, Ctl::Switch(Key::ClickAway, s.click_away));
             b.row("Esc clears filters too", None, Ctl::Switch(Key::EscFilters, s.esc_clears_filters));
-            b.row(
-                "Esc closes Quick Search",
-                Some("Once the search box and filters are empty"),
-                Ctl::Switch(Key::EscHides, s.esc_hides),
-            );
+            b.row("Esc closes Quick Search", Some("Once the search box and filters are empty"), Ctl::Switch(Key::EscHides, s.esc_hides));
             b.row("Close after opening a folder", Some("Opening a file always closes it"), Ctl::Switch(Key::FolderHide, s.hide_on_folder));
             b.card_end();
             b.heading("Sounds", true);
@@ -2113,17 +2109,16 @@ fn nav_key(main: HWND, vk: u16) -> bool {
         return false;
     }
     let Some((items, pane, focus)) = with(|a| {
-        let items: Vec<(Act, RECT, bool)> = a
-            .sheet
-            .items
-            .iter()
-            .filter_map(|it| it.act.clone().filter(focusable).map(|act| (act, it.rect, it.pane)))
-            .fold(Vec::new(), |mut v, (act, r, p)| {
-                if !v.iter().any(|(x, _, _): &(Act, RECT, bool)| *x == act) {
-                    v.push((act, r, p));
-                }
-                v
-            });
+        let items: Vec<(Act, RECT, bool)> =
+            a.sheet.items.iter().filter_map(|it| it.act.clone().filter(focusable).map(|act| (act, it.rect, it.pane))).fold(
+                Vec::new(),
+                |mut v, (act, r, p)| {
+                    if !v.iter().any(|(x, _, _): &(Act, RECT, bool)| *x == act) {
+                        v.push((act, r, p));
+                    }
+                    v
+                },
+            );
         (items, a.sheet.pane, a.sheet.focus.clone())
     }) else {
         return false;
@@ -2177,7 +2172,9 @@ fn nav_key(main: HWND, vk: u16) -> bool {
             v if v == VK_DOWN.0 => nav.get(at + 1).copied(),
             v if v == VK_RIGHT.0 => {
                 // The first control that is on screen, else the first one.
-                (0..n).find(|&i| items[i].2 && items[i].1.top >= pane.top && items[i].1.bottom <= pane.bottom).or((0..n).find(|&i| items[i].2))
+                (0..n)
+                    .find(|&i| items[i].2 && items[i].1.top >= pane.top && items[i].1.bottom <= pane.bottom)
+                    .or((0..n).find(|&i| items[i].2))
             }
             _ => None,
         }

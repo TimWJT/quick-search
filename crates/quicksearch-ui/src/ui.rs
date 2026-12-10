@@ -18,11 +18,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAP, BLENDFUNCTION, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_BOLD,
-    FW_SEMIBOLD, GetDC, GetMonitorInfoW, GetObjectW, GetTextExtentPoint32W, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
-    ReleaseDC, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_SEMIBOLD, GetDC,
+    GetMonitorInfoW, GetObjectW, GetTextExtentPoint32W, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkColor,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1457,8 +1457,7 @@ unsafe fn paint_chrome(hwnd: HWND, hdc: HDC) {
             (a.small_font, a.small_bold_font, a.tag_font, a.icon_font, a.icon_small_font),
         )
     });
-    let Some((dpi, cr, filter, sort, edit_focused, hover, banner_ver, has_text, status, (labels, row), chips, fonts)) = snap
-    else {
+    let Some((dpi, cr, filter, sort, edit_focused, hover, banner_ver, has_text, status, (labels, row), chips, fonts)) = snap else {
         return;
     };
     let (small_font, small_bold_font, tag_font, icon_font, icon_small_font) = fonts;
