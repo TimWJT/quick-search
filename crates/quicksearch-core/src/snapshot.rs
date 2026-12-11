@@ -321,6 +321,12 @@ impl Index {
                 ix.volumes[v].entries += 1;
             }
         }
+        // Searches scan the body's names as one block. A snapshot from before case-only renames
+        // were rewritten in place can have one elsewhere: put everything back in order once.
+        // Also lays out an index saved before equal names were shared (saves ~40% of name bytes).
+        if !ix.body_in_order() || ix.has_unshared_repeats() {
+            ix.compact();
+        }
         Ok(ix)
     }
 }
@@ -394,6 +400,21 @@ mod tests {
         back.apply(0, &[Change::Delete { frn: 500 }]);
         back.compact();
         assert_eq!(back.len(), ix.len() - 1);
+    }
+
+    #[test]
+    fn an_old_case_only_rename_is_put_back_in_order_on_load() {
+        // Older versions moved a case-only rename's name to the end of the arena, unflagged.
+        let mut ix = sample();
+        let users = find(&ix, "Users");
+        let off = ix.names.len() as u32;
+        ix.names.extend_from_slice(b"USERS");
+        ix.name_off[users as usize] = off;
+        assert!(!ix.body_in_order());
+        let back = Index::read_snapshot(&bytes(&ix)).unwrap();
+        assert!(back.body_in_order());
+        assert_eq!(back.len(), ix.len());
+        assert_eq!(back.path(find(&back, "notes.md")), b"C:\\USERS\\Tim\\notes.md");
     }
 
     #[test]

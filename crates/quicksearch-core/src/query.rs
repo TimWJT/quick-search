@@ -113,6 +113,10 @@ pub(crate) fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
     if hay.len() < needle.len() {
         return false;
     }
+    if rest.is_empty() && hay.len() < 64 {
+        // One byte in a short name: a plain loop beats setting up memchr2.
+        return if first.is_ascii_lowercase() { hay.iter().any(|&c| c | 0x20 == first) } else { hay.contains(&first) };
+    }
     let last_start = hay.len() - needle.len();
     let upper = first.to_ascii_uppercase();
     let mut from = 0;

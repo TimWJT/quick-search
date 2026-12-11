@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use quicksearch_proto::{Fields, Row, Sort, limits};
 use rayon::prelude::*;
 
-use crate::index::{F_DELETED, F_DIR, F_HIDDEN, F_MOVED, F_SYSTEM, Index, cmp_name};
-use crate::query::{Caches, DatePoint, Kind, MetaFilter, MetaKind, MetaSpec, Op, Query, QueryError};
+use crate::index::{F_DELETED, F_DIR, F_HIDDEN, F_MOVED, F_SYSTEM, Index, NONE, cmp_name};
+use crate::query::{Caches, DatePoint, Kind, Matcher, MetaFilter, MetaKind, MetaSpec, Op, Query, QueryError};
 
 /// Entries per parallel chunk of the body.
 const CHUNK: usize = 1 << 15;
@@ -18,6 +18,24 @@ const FUZZY_BELOW: usize = 20;
 const FUZZY_CANDIDATES: usize = 50_000;
 /// At most this many fuzzy results are added.
 const FUZZY_MAX: usize = 25;
+
+/// Off: every search checks names one at a time (the old way). Only for comparing the two in
+/// tests and benchmarks.
+#[doc(hidden)]
+pub static BLOCK_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Bytes every match has in its name. With one, a search scans each chunk's names as one block
+/// for the rarest of these bytes (SIMD), instead of checking 2 million names one at a time.
+struct Gate {
+    /// Lowercase when `ci`.
+    needle: Vec<u8>,
+    /// ASCII case-insensitive.
+    ci: bool,
+    /// Where the rarest byte is in `needle`.
+    rare: usize,
+    /// Where the next rarest byte (a different spot) is; `rare` again for a one-byte needle.
+    rare2: usize,
+}
 
 /// Matching entries after sorting, `offset` and `max`.
 #[derive(Debug, Default)]
@@ -311,6 +329,8 @@ impl Index {
             r * 2 + self.is_noise(e) as usize
         };
 
+        let gate = self.gate(q);
+
         // The sorted body, in parallel chunks, skipping tombstones and renamed entries.
         let chunks: Vec<(u32, u32)> =
             (self.body_start..self.compacted_end).step_by(CHUNK).map(|s| (s, (s + CHUNK as u32).min(self.compacted_end))).collect();
@@ -325,6 +345,13 @@ impl Index {
                 .map_init(
                     || (Vec::new(), q.caches()),
                     |(buf, caches), &(s, e)| {
+                        if let Some(g) = &gate {
+                            let mut n = 0u64;
+                            self.gate_scan(s, e, std::slice::from_ref(g), |id| {
+                                n += self.matches(id, q, &meta, buf, caches, false).is_some() as u64
+                            });
+                            return n;
+                        }
                         (s..e)
                             .filter(|&id| self.flags[id as usize] & skip == 0 && self.matches(id, q, &meta, buf, caches, false).is_some())
                             .count() as u64
@@ -337,21 +364,44 @@ impl Index {
         }
 
         // Each chunk keeps its matches in name order, split by rank.
-        let per_chunk: Vec<[Vec<u32>; BUCKETS]> = chunks
+        // In name order (relevance too: each bucket is in name order), only the first rows of
+        // each bucket can be shown, so a chunk keeps at most that many per bucket and just
+        // counts the rest. A one-letter search no longer collects a million ids to show 100.
+        let cap = match sort {
+            Sort::Relevance | Sort::NameAsc => (offset as usize).saturating_add(max.min(limits::MAX_ROWS) as usize).max(FUZZY_BELOW),
+            _ => usize::MAX,
+        };
+        let per_chunk: Vec<([Vec<u32>; BUCKETS], usize)> = chunks
             .par_iter()
             .map_init(
                 || (Vec::new(), q.caches()),
                 |(buf, caches), &(s, e)| {
                     let mut out: [Vec<u32>; BUCKETS] = Default::default();
-                    for id in s..e {
-                        if self.flags[id as usize] & skip != 0 {
-                            continue;
+                    let mut n = 0usize;
+                    let mut keep = |id: u32, r: u8| {
+                        n += 1;
+                        let b = &mut out[bucket(id, r)];
+                        if b.len() < cap {
+                            b.push(id);
                         }
-                        if let Some(r) = self.matches(id, q, &meta, buf, caches, false) {
-                            out[bucket(id, r)].push(id);
+                    };
+                    if let Some(g) = &gate {
+                        self.gate_scan(s, e, std::slice::from_ref(g), |id| {
+                            if let Some(r) = self.matches(id, q, &meta, buf, caches, false) {
+                                keep(id, r);
+                            }
+                        });
+                    } else {
+                        for id in s..e {
+                            if self.flags[id as usize] & skip != 0 {
+                                continue;
+                            }
+                            if let Some(r) = self.matches(id, q, &meta, buf, caches, false) {
+                                keep(id, r);
+                            }
                         }
                     }
-                    out
+                    (out, n)
                 },
             )
             .collect();
@@ -366,12 +416,13 @@ impl Index {
         }
         let by_name = |a: &u32, b: &u32| cmp_name(self.name(*a), self.name(*b)).then(a.cmp(b));
 
-        let mut total: usize =
-            per_chunk.iter().map(|b| b.iter().map(Vec::len).sum::<usize>()).sum::<usize>() + extra.iter().map(Vec::len).sum::<usize>();
-        let mut all = Vec::with_capacity(total);
+        let mut total: usize = per_chunk.iter().map(|c| c.1).sum::<usize>() + extra.iter().map(Vec::len).sum::<usize>();
+        let kept =
+            per_chunk.iter().map(|c| c.0.iter().map(Vec::len).sum::<usize>()).sum::<usize>() + extra.iter().map(Vec::len).sum::<usize>();
+        let mut all = Vec::with_capacity(kept);
         for (r, ex) in extra.iter_mut().enumerate() {
             let from = all.len();
-            for c in &per_chunk {
+            for (c, _) in &per_chunk {
                 all.extend_from_slice(&c[r]);
             }
             if !ex.is_empty() {
@@ -414,6 +465,172 @@ impl Index {
         Ok(SearchResult { total: total as u64, entries })
     }
 
+    /// How often each byte appears in the names (built once, in parallel).
+    fn byte_freq(&self) -> &[u64; 256] {
+        self.byte_freq.get_or_init(|| {
+            let add = |mut a: [u64; 256], b: [u64; 256]| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                a
+            };
+            let f = self
+                .names
+                .par_chunks(1 << 20)
+                .map(|c| {
+                    let mut f = [0u64; 256];
+                    for &b in c {
+                        f[b as usize] += 1;
+                    }
+                    f
+                })
+                .reduce(|| [0; 256], add);
+            Box::new(f)
+        })
+    }
+
+    /// The best [`Gate`] for `q`: of the bytes every match must have in its name, the run with
+    /// the rarest byte. `None` when there's no such run, or it's one byte so common that
+    /// checking each name is faster.
+    fn gate(&self, q: &Query) -> Option<Gate> {
+        let mut runs: Vec<(Vec<u8>, bool)> = Vec::new();
+        for t in q.terms.iter().filter(|t| !t.negate && !t.path) {
+            match &t.m {
+                Matcher::AsciiCi(n) if !n.is_empty() => runs.push((n.clone(), true)),
+                Matcher::Exact(n) if !n.is_empty() => runs.push((n.clone(), false)),
+                Matcher::Glob { case, must, .. } if !must.is_empty() => runs.push((must.clone(), !case)),
+                _ => {}
+            }
+        }
+        if let Some([ext]) = q.ext_in.as_deref()
+            && !ext.is_empty()
+        {
+            let mut n = vec![b'.'];
+            n.extend(ext.iter().map(u8::to_ascii_lowercase));
+            runs.push((n, true));
+        }
+        if runs.is_empty() || self.compacted_end <= self.body_start || !BLOCK_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let freq = self.byte_freq();
+        let score = |b: u8, ci: bool| {
+            if ci && b.is_ascii_alphabetic() {
+                freq[b.to_ascii_lowercase() as usize] + freq[b.to_ascii_uppercase() as usize]
+            } else {
+                freq[b as usize]
+            }
+        };
+        let (needle, ci, rare, count) = runs
+            .into_iter()
+            .filter_map(|(n, ci)| {
+                let (rare, count) = n.iter().enumerate().map(|(i, &b)| (i, score(b, ci))).min_by_key(|x| x.1)?;
+                Some((n, ci, rare, count))
+            })
+            .min_by_key(|x| x.3)?;
+        // Two bytes at once are rare enough. One common byte alone (like "a") would stop on most
+        // names: checking each name is faster then.
+        if needle.len() == 1 && self.names.len() >= 1 << 16 && count > self.names.len() as u64 / 40 {
+            return None;
+        }
+        // The second byte: the rarest of the rest, ideally a different byte value.
+        let rare2 = (0..needle.len())
+            .filter(|&i| i != rare)
+            .min_by_key(|&i| (needle[i].eq_ignore_ascii_case(&needle[rare]), score(needle[i], ci)))
+            .unwrap_or(rare);
+        Some(Gate { needle, ci, rare, rare2 })
+    }
+
+    /// Gates that together let through every name the fuzzy pass could take, or `None` when
+    /// every name must be checked.
+    /// - A typo hit is within one edit of the word (6+ letters): one edit (a swap of two letters
+    ///   included) breaks at most two of the word's first three letter pairs, so the name holds
+    ///   at least one of them.
+    /// - An in-order hit holds every letter of the ASCII words, so their rarest one.
+    fn fuzzy_gates(&self, single: Option<&[u8]>, words: &[Vec<u8>]) -> Option<Vec<Gate>> {
+        if words.is_empty() || !BLOCK_SCAN.load(std::sync::atomic::Ordering::Relaxed) || self.compacted_end <= self.body_start {
+            return None;
+        }
+        let freq = self.byte_freq();
+        let score = |b: u8| freq[b.to_ascii_lowercase() as usize] + freq[b.to_ascii_uppercase() as usize];
+        let b = words.iter().flatten().copied().min_by_key(|&b| score(b))?;
+        let mut gates = vec![Gate { needle: vec![b], ci: true, rare: 0, rare2: 0 }];
+        if let Some(w) = single {
+            if w.len() < 6 {
+                return None;
+            }
+            for k in [0, 2, 4] {
+                let pair = &w[k..k + 2];
+                // A pair holding the letter above, or already listed, lets nothing new through.
+                if pair.contains(&b) || gates.iter().any(|g| g.needle == pair) {
+                    continue;
+                }
+                gates.push(Gate { needle: pair.to_vec(), ci: true, rare: 0, rare2: 1 });
+            }
+        }
+        Some(gates)
+    }
+
+    /// Calls `f` with each entry in `s..e` (not deleted or moved) whose name holds the bytes of
+    /// any of `gates`, once each, in id order. One pass over the names however many gates.
+    /// Relies on the body's unmoved names being in id order in the arena, back to back
+    /// ([`Index::body_in_order`]).
+    fn gate_scan(&self, s: u32, e: u32, gates: &[Gate], mut f: impl FnMut(u32)) {
+        let unmoved = |id: &u32| self.flags[*id as usize] & F_MOVED == 0;
+        let (Some(first), Some(last)) = ((s..e).find(unmoved), (s..e).rev().find(unmoved)) else {
+            return;
+        };
+        let lo = self.name_off[first as usize] as usize;
+        let hi = self.name_off[last as usize] as usize + self.name_len[last as usize] as usize;
+        let hay = &self.names[lo..hi];
+        // `cur`: the entry whose name holds the hit; found by walking forward, never back.
+        // Equal neighbours share one copy of their name: `run` is the first of those.
+        let (mut run, mut cur, mut next, mut reported) = (NONE, NONE, first, NONE);
+        // `at`: where gate `k`'s needle might start in `hay`. Calls come in order of `at`.
+        let mut hit = |at: usize, k: usize| {
+            let g = &gates[k];
+            let n = g.needle.len();
+            let Some(win) = hay.get(at..at + n) else { return };
+            if if g.ci { !win.eq_ignore_ascii_case(&g.needle) } else { win != g.needle.as_slice() } {
+                return;
+            }
+            let abs = lo + at;
+            while next <= last {
+                let i = next as usize;
+                if self.flags[i] & F_MOVED == 0 {
+                    if self.name_off[i] as usize > abs {
+                        break;
+                    }
+                    if cur == NONE || self.name_off[i] != self.name_off[cur as usize] {
+                        run = next;
+                    }
+                    cur = next;
+                }
+                next += 1;
+            }
+            if cur == NONE || cur == reported {
+                return;
+            }
+            let i = cur as usize;
+            // A run across two names isn't a hit.
+            if abs + n > self.name_off[i] as usize + self.name_len[i] as usize {
+                return;
+            }
+            reported = cur;
+            for id in run..=cur {
+                if self.flags[id as usize] & (F_DELETED | F_MOVED) == 0 {
+                    f(id);
+                }
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        if gates.len() <= 8 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is there (checked just above).
+            unsafe { pair_scan_avx2(hay, gates, &mut hit) };
+            return;
+        }
+        pair_scan_scalar(hay, gates, 0, &mut hit);
+    }
+
     /// Names that hold the pattern's letters in order (like fzf) and pass every other part of
     /// the query, best nucleo score first, leaving out `exact`. Scans in parallel; stops
     /// collecting after [`FUZZY_CANDIDATES`] and returns at most [`FUZZY_MAX`].
@@ -437,8 +654,9 @@ impl Index {
         let pat = Pattern::new(pattern, CaseMatching::Ignore, Normalization::Smart, AtomKind::Fuzzy);
         let found = AtomicUsize::new(0);
         let skip = F_DELETED | F_MOVED;
-        let new_state = || (Vec::new(), q.caches(), nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new());
-        let scan = |(buf, caches, matcher, utf32): &mut (Vec<u8>, Caches, nucleo_matcher::Matcher, Vec<char>),
+        // The nucleo matcher is made on first use: it takes ~0.1 ms, and most chunks never need it.
+        let new_state = || (Vec::new(), q.caches(), None, Vec::new());
+        let scan = |(buf, caches, matcher, utf32): &mut (Vec<u8>, Caches, Option<nucleo_matcher::Matcher>, Vec<char>),
                     ids: &mut dyn Iterator<Item = u32>| {
             let mut out = Vec::new();
             for id in ids {
@@ -466,16 +684,27 @@ impl Index {
                     continue;
                 }
                 let text = String::from_utf8_lossy(name);
-                if let Some(score) = pat.score(nucleo_matcher::Utf32Str::new(&text, utf32), matcher) {
+                if let Some(score) = pat.score(
+                    nucleo_matcher::Utf32Str::new(&text, utf32),
+                    matcher.get_or_insert_with(|| nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT)),
+                ) {
                     found.fetch_add(1, AtOrd::Relaxed);
                     out.push((id, score));
                 }
             }
             out
         };
+        let gates = self.fuzzy_gates(single_ascii.as_deref(), &ascii_words);
         let mut scored: Vec<(u32, u32)> = chunks
             .par_iter()
-            .map_init(new_state, |st, &(s, e)| scan(st, &mut (s..e).filter(|&id| self.flags[id as usize] & skip == 0)))
+            .map_init(new_state, |st, &(s, e)| match &gates {
+                Some(gates) => {
+                    let mut ids = Vec::new();
+                    self.gate_scan(s, e, gates, |id| ids.push(id));
+                    scan(st, &mut ids.into_iter())
+                }
+                None => scan(st, &mut (s..e).filter(|&id| self.flags[id as usize] & skip == 0)),
+            })
             .flatten()
             .collect();
         scored.extend(scan(&mut new_state(), &mut pending.iter().copied()));
@@ -706,6 +935,92 @@ fn subsequence_ci(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// One gate's two rare bytes, ready to compare: `(byte | fold) == want` at `at + d`.
+#[derive(Clone, Copy)]
+struct Pair {
+    d1: usize,
+    f1: u8,
+    b1: u8,
+    d2: usize,
+    f2: u8,
+    b2: u8,
+    /// Needle length.
+    n: usize,
+}
+
+impl Pair {
+    fn of(g: &Gate) -> Pair {
+        let fold = |b: u8| -> (u8, u8) { if g.ci && b.is_ascii_alphabetic() { (0x20, b.to_ascii_lowercase()) } else { (0, b) } };
+        let ((f1, b1), (f2, b2)) = (fold(g.needle[g.rare]), fold(g.needle[g.rare2]));
+        Pair { d1: g.rare, f1, b1, d2: g.rare2, f2, b2, n: g.needle.len() }
+    }
+    #[inline]
+    fn at(&self, hay: &[u8], at: usize) -> bool {
+        at + self.n <= hay.len() && (hay[at + self.d1] | self.f1) == self.b1 && (hay[at + self.d2] | self.f2) == self.b2
+    }
+}
+
+/// Calls `hit(at, k)` for every `at >= from` where gate `k`'s two rare bytes sit at their
+/// places (ASCII case folded when the gate is `ci`), in increasing order of `at`.
+fn pair_scan_scalar(hay: &[u8], gates: &[Gate], from: usize, hit: &mut impl FnMut(usize, usize)) {
+    let pairs: Vec<Pair> = gates.iter().map(Pair::of).collect();
+    for at in from..hay.len() {
+        for (k, p) in pairs.iter().enumerate() {
+            if p.at(hay, at) {
+                hit(at, k);
+            }
+        }
+    }
+}
+
+/// [`pair_scan_scalar`], 32 places per step for up to 8 gates. Most names never reach `hit`,
+/// which checks the whole needle. May report places that don't match (folding also maps some
+/// non-letters together), never misses one.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pair_scan_avx2(hay: &[u8], gates: &[Gate], hit: &mut impl FnMut(usize, usize)) {
+    use std::arch::x86_64::*;
+    let pairs: Vec<Pair> = gates.iter().map(Pair::of).collect();
+    // Full steps need `at + 32 + d <= len` for every load.
+    let reach = pairs.iter().map(|p| p.d1.max(p.d2)).max().unwrap_or(0) + 32;
+    let mut at = 0usize;
+    // SAFETY (whole block): every load reads 32 bytes at `at + d` with `at + d + 32 <= len`.
+    unsafe {
+        let v: Vec<[__m256i; 4]> = pairs
+            .iter()
+            .map(|p| {
+                [_mm256_set1_epi8(p.f1 as i8), _mm256_set1_epi8(p.b1 as i8), _mm256_set1_epi8(p.f2 as i8), _mm256_set1_epi8(p.b2 as i8)]
+            })
+            .collect();
+        let ptr = hay.as_ptr();
+        let mut masks = [0u32; 8];
+        while at + reach <= hay.len() {
+            let mut any = 0u32;
+            for (k, (p, [f1, b1, f2, b2])) in pairs.iter().zip(&v).enumerate() {
+                let x1 = _mm256_or_si256(_mm256_loadu_si256(ptr.add(at + p.d1) as *const __m256i), *f1);
+                let mut eq = _mm256_cmpeq_epi8(x1, *b1);
+                if p.d2 != p.d1 {
+                    let x2 = _mm256_or_si256(_mm256_loadu_si256(ptr.add(at + p.d2) as *const __m256i), *f2);
+                    eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(x2, *b2));
+                }
+                masks[k] = _mm256_movemask_epi8(eq) as u32;
+                any |= masks[k];
+            }
+            while any != 0 {
+                let bit = any.trailing_zeros();
+                for (k, m) in masks[..pairs.len()].iter().enumerate() {
+                    if m & (1 << bit) != 0 && at + bit as usize + pairs[k].n <= hay.len() {
+                        hit(at + bit as usize, k);
+                    }
+                }
+                any &= any - 1;
+            }
+            at += 32;
+        }
+    }
+    pair_scan_scalar(hay, gates, at, hit);
+}
+
 /// Merges the sorted `extra` (a few entries) into the sorted run `all[from..]` (maybe millions):
 /// a binary search per extra entry, then one pass of moves from the back. No name comparisons
 /// beyond the searches.
@@ -873,6 +1188,123 @@ mod tests {
         // Same answers after compacting.
         ix.compact();
         assert_eq!(names(&ix, "notes", Sort::Relevance), want);
+    }
+
+    #[test]
+    fn block_scan_finds_what_checking_each_name_finds() {
+        use crate::index::tests::up;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut ix = sample();
+        ix.apply(0, &[up(500, 106, "aaa notes.txt", false, true), up(501, 106, "zzz Notes.TXT", false, true)]);
+        ix.apply(0, &[up(117, 106, "notes-config.json", false, false)]); // renamed: moved
+        ix.apply(0, &[up(105, 5, "USERS", true, false)]); // case only: rewritten in place
+        ix.apply(0, &[up(114, 113, "READme.MD", false, false)]);
+        ix.apply(0, &[crate::index::Change::Delete { frn: 107 }]); // notes.md
+        assert!(ix.body_in_order());
+        assert_eq!(ix.path(find(&ix, "READme.MD")), b"C:\\USERS\\Tim\\node_modules\\READme.MD");
+        let queries = [
+            "notes",
+            "NOTES",
+            "users",
+            "case: USERS",
+            "case: Users",
+            "readme",
+            "case: READme",
+            "md",
+            "ext:md",
+            "ext:txt",
+            "*.txt",
+            "case: *.TXT",
+            "e",
+            ".",
+            "s",
+            "notes !txt",
+            "config",
+            "kernel",
+            "nope",
+            "ntoes",
+            "notse",
+            "repotr",
+            "o t",
+        ];
+        for text in queries {
+            for fuzzy in [false, true] {
+                let q = Query::parse(text, QueryOptions { fuzzy, ..Default::default() }).unwrap();
+                for sort in [Sort::Relevance, Sort::NameAsc, Sort::PathDesc] {
+                    BLOCK_SCAN.store(false, Relaxed);
+                    let old = ix.search(&q, sort, 0, 100, false).unwrap();
+                    let old_n = ix.search(&q, sort, 0, 0, true).unwrap().total;
+                    BLOCK_SCAN.store(true, Relaxed);
+                    let new = ix.search(&q, sort, 0, 100, false).unwrap();
+                    let new_n = ix.search(&q, sort, 0, 0, true).unwrap().total;
+                    assert_eq!((old.total, &old.entries, old_n), (new.total, &new.entries, new_n), "{text:?} {sort:?} fuzzy={fuzzy}");
+                }
+            }
+        }
+        assert_eq!(names(&ix, "users", Sort::NameAsc), ["USERS"]);
+        assert_eq!(names(&ix, "case: Users", Sort::NameAsc), Vec::<String>::new());
+    }
+
+    #[test]
+    fn equal_names_share_one_copy_and_are_all_found() {
+        use crate::index::tests::up;
+        let mut ix = sample();
+        // Three more readme.md, one notes.md: after compacting, equal names share bytes.
+        ix.apply(
+            0,
+            &[up(600, 106, "readme.md", false, true), up(601, 108, "readme.md", false, true), up(602, 101, "readme.md", false, true)],
+        );
+        ix.apply(0, &[up(603, 108, "notes.md", false, true)]);
+        ix.compact();
+        let readmes: Vec<u32> = (0..ix.flags_len() as u32).filter(|&e| ix.is_live(e) && ix.name(e) == b"readme.md").collect();
+        assert_eq!(readmes.len(), 4);
+        assert!(readmes.iter().all(|&e| ix.name_off[e as usize] == ix.name_off[readmes[0] as usize]));
+        assert!(ix.body_in_order());
+        assert_eq!(names(&ix, "readme", Sort::NameAsc).len(), 4);
+        let exact = |ix: &Index, text: &str| {
+            let q = Query::parse(text, QueryOptions { match_case: true, ..Default::default() }).unwrap();
+            ix.search(&q, Sort::NameAsc, 0, 100, false).unwrap().total
+        };
+        assert_eq!(exact(&ix, "readme.md"), 4);
+        // A case-only rename of one of them doesn't rename the others.
+        ix.apply(0, &[up(601, 108, "README.md", false, false)]);
+        assert_eq!(exact(&ix, "README"), 1);
+        assert_eq!(exact(&ix, "readme.md"), 3);
+        assert_eq!(names(&ix, "readme", Sort::NameAsc).len(), 4);
+        assert!(ix.body_in_order());
+        // Deleting one leaves the rest.
+        ix.apply(0, &[crate::index::Change::Delete { frn: 600 }]);
+        assert_eq!(names(&ix, "readme", Sort::NameAsc).len(), 3);
+        // And compacting again keeps them right.
+        ix.compact();
+        assert!(ix.body_in_order());
+        assert_eq!((exact(&ix, "README"), exact(&ix, "readme.md")), (1, 2));
+        let snap = {
+            let mut v = Vec::new();
+            ix.write_snapshot(&mut v).unwrap();
+            Index::read_snapshot(&v).unwrap()
+        };
+        assert_eq!(names(&snap, "readme", Sort::NameAsc).len(), 3);
+    }
+
+    #[test]
+    fn pair_scan_avx2_matches_scalar() {
+        let hay = b"Notepad.exeNOTEPAD_x_zz.txtZebra@`notes0123456789abcdefghijklmnopqrstuvwxyzNotEpAd".repeat(5);
+        let gates = [
+            Gate { needle: b"notepad".to_vec(), ci: true, rare: 3, rare2: 5 },
+            Gate { needle: b"z".to_vec(), ci: true, rare: 0, rare2: 0 },
+            Gate { needle: b"@".to_vec(), ci: false, rare: 0, rare2: 0 },
+            Gate { needle: b"Ze".to_vec(), ci: false, rare: 0, rare2: 1 },
+        ];
+        let mut want = Vec::new();
+        pair_scan_scalar(&hay, &gates, 0, &mut |at, k| want.push((at, k)));
+        assert!(want.len() > 20);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let mut got = Vec::new();
+            unsafe { pair_scan_avx2(&hay, &gates, &mut |at, k| got.push((at, k))) };
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

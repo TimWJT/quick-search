@@ -21,5 +21,5 @@ pub mod win;
 pub use index::{Change, EntryMeta, Index, JournalPos, MAX_VOLUMES, NONE, VolumeInfo, VolumeLoader, record_of};
 pub use query::{Query, QueryError};
 pub use quicksearch_proto as proto;
-pub use search::SearchResult;
+pub use search::{BLOCK_SCAN, SearchResult};
 pub use snapshot::{SnapshotError, VERSION as SNAPSHOT_VERSION};

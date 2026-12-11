@@ -187,6 +187,10 @@ pub struct Index {
     /// Bit per entry: a folder in a noise location. Built lazily by the first relevance
     /// search; see [`Index::noise`]. Reset with `folder_rank` on any folder change.
     pub(crate) noise: std::sync::OnceLock<Vec<u64>>,
+    /// How often each byte appears in the names. Built by the first search that scans the
+    /// names as one block, to pick the rarest byte of the word; it only steers speed, so it is
+    /// rebuilt at compaction, not on every change.
+    pub(crate) byte_freq: std::sync::OnceLock<Box<[u64; 256]>>,
 }
 
 /// What a caller needs to know about one volume.
@@ -249,6 +253,37 @@ impl Index {
             + self.extra_links.values().map(v).sum::<usize>()
             + self.folder_rank.get().map_or(0, FolderRank::bytes)
             + self.noise.get().map_or(0, v)
+    }
+
+    /// Entry ids in use (roots, body, tail), for benchmarks.
+    #[doc(hidden)]
+    pub fn flags_len(&self) -> usize {
+        self.flags.len()
+    }
+
+    /// [`Index::memory_bytes`] split by part, for benchmarks.
+    #[doc(hidden)]
+    pub fn memory_report(&self) -> Vec<(&'static str, usize)> {
+        fn v<T>(x: &Vec<T>) -> usize {
+            x.capacity() * size_of::<T>()
+        }
+        vec![
+            ("names", v(&self.names)),
+            ("name_off", v(&self.name_off)),
+            ("name_len", v(&self.name_len)),
+            ("parent", v(&self.parent)),
+            ("flags", v(&self.flags)),
+            ("size", self.size.as_ref().map_or(0, SizeCol::bytes)),
+            ("mtime", self.mtime.as_ref().map_or(0, DateCol::bytes)),
+            ("ctime", self.ctime.as_ref().map_or(0, DateCol::bytes)),
+            ("record maps", self.volumes.iter().map(|x| v(&x.record_to_entry)).sum::<usize>()),
+            (
+                "hard links",
+                self.extra_links.capacity() * (size_of::<((u8, u64), Vec<u32>)>() + 1) + self.extra_links.values().map(v).sum::<usize>(),
+            ),
+            ("folder rank", self.folder_rank.get().map_or(0, FolderRank::bytes)),
+            ("noise", self.noise.get().map_or(0, v)),
+        ]
     }
 
     // ---- Reading entries ---------------------------------------------------------------
@@ -465,16 +500,7 @@ impl Index {
                 let i = e as usize;
                 let p_eff = if p == e { root } else { p };
                 if self.name(e) != name {
-                    let reorder = cmp_name(self.name(e), name) != Ordering::Equal;
-                    let off = u32::try_from(self.names.len()).expect("name arena over 4 GiB");
-                    grow_names(&mut self.names, name.len());
-                    self.names.extend_from_slice(name);
-                    self.name_off[i] = off;
-                    self.name_len[i] = name.len() as u16;
-                    if reorder && e < self.compacted_end && self.flags[i] & F_MOVED == 0 {
-                        self.flags[i] |= F_MOVED;
-                        self.moved.push(e);
-                    }
+                    self.rename(e, name);
                 }
                 if (self.flags[i] | attrs) & F_DIR != 0 {
                     self.reset_folder_caches();
@@ -609,16 +635,7 @@ impl Index {
             self.drop_extra_links(vol, rec);
         }
         if !same_name {
-            let reorder = cmp_name(self.name(e), name) != Ordering::Equal;
-            let off = u32::try_from(self.names.len()).expect("name arena over 4 GiB");
-            grow_names(&mut self.names, name.len());
-            self.names.extend_from_slice(name);
-            self.name_off[i] = off;
-            self.name_len[i] = name.len() as u16;
-            if reorder && e < self.compacted_end && self.flags[i] & F_MOVED == 0 {
-                self.flags[i] |= F_MOVED;
-                self.moved.push(e);
-            }
+            self.rename(e, name);
         }
         if (self.flags[i] | attrs) & F_DIR != 0 {
             self.reset_folder_caches();
@@ -760,15 +777,35 @@ impl Index {
         }
         let keep = roots.len() + order.len();
 
-        let mut names = Vec::with_capacity(order.iter().map(|&e| self.name_len[e as usize] as usize).sum::<usize>() + 64);
+        // Equal names sit next to each other in name order: each run is stored once and its
+        // entries share the bytes (about 40% of all name bytes are repeats like "index.js").
+        let ids = || roots.iter().chain(&order);
+        let mut arena = 0usize;
+        let mut prev: &[u8] = &[];
+        for &e in ids() {
+            let n = self.name(e);
+            if n != prev || arena == 0 {
+                arena += n.len();
+            }
+            prev = n;
+        }
+        let mut names = Vec::with_capacity(arena + 64);
         let mut name_off = Vec::with_capacity(keep);
         let mut name_len = Vec::with_capacity(keep);
         let mut parent = Vec::with_capacity(keep);
         let mut flags = Vec::with_capacity(keep);
-        for &old in roots.iter().chain(&order) {
+        let mut last: Option<(usize, usize)> = None; // (offset, length) of the previous name
+        for &old in ids() {
             let o = old as usize;
-            name_off.push(names.len() as u32);
-            names.extend_from_slice(self.name(old));
+            let n = self.name(old);
+            match last {
+                Some((off, len)) if len == n.len() && &names[off..off + len] == n => name_off.push(off as u32),
+                _ => {
+                    last = Some((names.len(), n.len()));
+                    name_off.push(names.len() as u32);
+                    names.extend_from_slice(n);
+                }
+            }
             name_len.push(self.name_len[o]);
             parent.push(match self.parent[o] {
                 NONE => NONE,
@@ -781,7 +818,6 @@ impl Index {
             });
             flags.push(self.flags[o] & !F_MOVED);
         }
-        let ids = || roots.iter().chain(&order);
         if let Some(c) = &mut self.size {
             *c = c.permuted(ids());
         }
@@ -818,7 +854,65 @@ impl Index {
         self.compacted_end = keep as u32;
         self.moved = Vec::new();
         self.deleted = 0;
+        self.byte_freq = std::sync::OnceLock::new();
         self.reset_folder_caches();
+    }
+
+    /// Gives `e` a new name. In the body, a name that only changes ASCII case (same length,
+    /// same order) is rewritten in place; any other new name goes to the end of the arena and
+    /// the entry is marked moved. So the names of the body's unmoved entries stay in id order
+    /// in the arena, which lets a search scan them as one block ([`Index::body_in_order`]).
+    fn rename(&mut self, e: u32, name: &[u8]) {
+        let i = e as usize;
+        let in_body = e >= self.body_start && e < self.compacted_end && self.flags[i] & F_MOVED == 0;
+        // Shared with an equal neighbour's name: rewriting it would rename that one too.
+        let shared = |j: u32| j >= self.body_start && j < self.compacted_end && self.name_off[j as usize] == self.name_off[i];
+        if in_body && cmp_name(self.name(e), name) == Ordering::Equal && !shared(e.wrapping_sub(1)) && !shared(e + 1) {
+            let off = self.name_off[i] as usize;
+            self.names[off..off + name.len()].copy_from_slice(name);
+            return;
+        }
+        let off = u32::try_from(self.names.len()).expect("name arena over 4 GiB");
+        grow_names(&mut self.names, name.len());
+        self.names.extend_from_slice(name);
+        self.name_off[i] = off;
+        self.name_len[i] = name.len() as u16;
+        if in_body {
+            self.flags[i] |= F_MOVED;
+            self.moved.push(e);
+        }
+    }
+
+    /// True if two neighbours in the body have equal names stored twice (an index compacted by
+    /// a version before names were shared).
+    pub(crate) fn has_unshared_repeats(&self) -> bool {
+        (self.body_start.saturating_add(1)..self.compacted_end).any(|e| {
+            let (a, b) = ((e - 1) as usize, e as usize);
+            (self.flags[a] | self.flags[b]) & F_MOVED == 0 && self.name_off[a] != self.name_off[b] && self.name(e - 1) == self.name(e)
+        })
+    }
+
+    /// True if the body's unmoved entries have their names in id order in the arena, none
+    /// overlapping, except that equal neighbours may share one copy. Always true after
+    /// [`Index::compact`]; an older snapshot may break it.
+    pub(crate) fn body_in_order(&self) -> bool {
+        let (mut start, mut end) = (usize::MAX, 0usize);
+        for e in self.body_start..self.compacted_end {
+            let i = e as usize;
+            if self.flags[i] & F_MOVED != 0 {
+                continue;
+            }
+            let off = self.name_off[i] as usize;
+            let len = self.name_len[i] as usize;
+            if off == start && off + len == end {
+                continue; // shares the previous name
+            }
+            if off < end {
+                return false;
+            }
+            (start, end) = (off, off + len);
+        }
+        true
     }
 
     /// Drops what's derived from folder names and parents. Called on any folder change.

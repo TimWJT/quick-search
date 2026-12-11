@@ -70,6 +70,36 @@ fn main() {
     std::process::exit(3);
 }
 
+/// Asks Windows not to run this process in efficiency mode (EcoQoS). Windows otherwise treats a
+/// service as background work: slower clocks and the efficient cores, which made every search
+/// about twice as slow (measured: 10 ms became 18 ms). The service sleeps between searches, so
+/// this costs nothing while idle.
+#[cfg(windows)]
+fn full_speed() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    // Control the setting (mask), and turn throttling off (state 0).
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: a valid struct of the size given, for our own process.
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if ok == 0 {
+        log("couldn't turn off efficiency mode; searches may be slower");
+    }
+}
+
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -146,6 +176,7 @@ date_created = {on}
 #[cfg(windows)]
 fn start() -> Result<(std::sync::Arc<engine::Engine>, pipe::Server), String> {
     LOG_TO_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
+    full_speed();
     quicksearch_core::win::set_date_created(quicksearch_core::win::read_date_created_setting());
     let engine = engine::Engine::new();
     let server = pipe::Server::start(engine.clone(), quicksearch_proto::PIPE_NAME).map_err(|e| {
