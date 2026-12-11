@@ -79,6 +79,7 @@ pub(super) enum Act {
     ExRemove(String),
     ExAddBack(String),
     CheckNow,
+    CopyReport,
     /// Press or drag on the volume slider.
     Volume,
     /// Open the key editor for a shortcut (`settings::ACTIONS` index, or [`GLOBAL`]).
@@ -202,6 +203,8 @@ pub(super) struct Sheet {
     dragging: Option<Act>,
     /// Index info for the About page, once the service answered.
     pub status_line: Option<String>,
+    /// The problem report was copied (the button says so).
+    report_copied: bool,
     pane: RECT,
     ex_edit: HWND,
     hex_edit: HWND,
@@ -325,6 +328,7 @@ pub(super) fn create(parent: HWND, inst: HINSTANCE) -> Sheet {
             hsl: (200.0, 80.0, 62.0),
             dragging: None,
             status_line: None,
+            report_copied: false,
             pane: RECT::default(),
             ex_edit,
             hex_edit,
@@ -1387,6 +1391,15 @@ fn page_body(b: &mut B<'_>, sh: &Sheet, page: Page) {
                 (None, _) => ("Updates".to_owned(), None),
             };
             b.row(&msg, hint, Ctl::Button(Act::CheckNow, "Check now".into(), true));
+            b.row(
+                "Something not working?",
+                Some("Copies versions, drives and recent crashes (no file names) to paste in a message"),
+                Ctl::Button(
+                    Act::CopyReport,
+                    if sh.report_copied { "Copied, paste it in a message" } else { "Copy problem report" }.into(),
+                    false,
+                ),
+            );
             b.card_end();
         }
     }
@@ -2104,6 +2117,12 @@ fn act_now(main: HWND, act: Act, pt: POINT) {
             } else {
                 start_update_check(main, true);
             }
+            redraw();
+        }
+        Act::CopyReport => {
+            let text = crate::report::problem_report();
+            let ok = crate::shell::copy_text(main, &text);
+            with(|a| a.sheet.report_copied = ok);
             redraw();
         }
         Act::KeyOpen(id) => {
