@@ -259,7 +259,7 @@ fn main() {
         let hide = r#"!hidden: !"\node_modules\" !"\.git\" !"\AppData\Local\Temp\" !"\AppData\Roaming\Microsoft\Windows\Recent\" !"\__pycache__\" !"\.venv\" !"\$Recycle.Bin\" !"\Windows\WinSxS\" !"\INetCache\""#;
         let fuzzy = QueryOptions { fuzzy: true, ..Default::default() };
         let count = QueryOptions { count_only: true, fuzzy: true, ..Default::default() };
-        let mut key = |typed: &str, new: bool| {
+        let key = |typed: &str, new: bool| {
             quicksearch_core::DIR_BITS.store(new, Relaxed);
             let t = Instant::now();
             let q = Query::parse(&format!("{typed} {hide}"), fuzzy).unwrap();
