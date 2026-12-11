@@ -938,7 +938,7 @@ pub(super) fn recording() -> bool {
 }
 
 /// Closes the key editor. The open/close shortcut was switched off while recording: back on.
-fn end_edit(main: HWND) {
+pub(super) fn end_edit(main: HWND) {
     if with(|a| a.sheet.key_edit.take()).flatten().is_some_and(|e| e.id == GLOBAL) {
         unsafe {
             let _ = UnregisterHotKey(Some(main), HOTKEY_ID);

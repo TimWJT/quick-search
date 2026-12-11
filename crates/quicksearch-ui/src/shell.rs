@@ -396,9 +396,17 @@ pub fn clipboard_files(hwnd: HWND) -> (Vec<Vec<u16>>, bool) {
     (out, cut)
 }
 
-/// Whether the clipboard holds files (from Explorer's Copy or ours).
-pub fn clipboard_has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+/// Empties the clipboard if it still holds exactly `files` (after they were cut and pasted).
+pub fn clear_clipboard_files(hwnd: HWND, files: &[Vec<u16>]) {
+    if clipboard_files(hwnd).0 != files {
+        return;
+    }
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
 }
 
 /// What a file operation did.

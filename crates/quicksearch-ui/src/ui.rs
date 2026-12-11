@@ -1378,6 +1378,8 @@ fn start_fresh_if_set(hwnd: HWND) {
 }
 
 fn hide(hwnd: HWND) {
+    // A shortcut being recorded: stop, so the open/close shortcut (off while recording) is back on.
+    sheet::end_edit(hwnd);
     remember_rect(hwnd);
     with(|a| a.hidden_at = Some(std::time::Instant::now()));
     unsafe {
@@ -2754,23 +2756,34 @@ fn parent_folder(path: &[u8]) -> Option<Vec<u16>> {
     Some(parent.as_os_str().encode_wide().collect())
 }
 
-/// Ctrl+V: copies the files on the clipboard into the folder of the selected result, like
-/// pasting in Explorer while looking at that folder. A name that's taken gets " - Copy".
+/// Ctrl+V in the list: copies the files on the clipboard into the folder of the selected
+/// result, like pasting in Explorer while looking at that folder. A name that's taken gets
+/// " - Copy". Needs a row picked by hand (never the top one by default), and asks before a move.
 fn paste_files(hwnd: HWND) {
-    let rows = selected_rows(true);
+    let rows = selected_rows(false);
     let (files, cut) = shell::clipboard_files(hwnd);
     if files.is_empty() {
         flash_status("Nothing to paste: copy a file first");
         return;
     }
     let Some(dest) = paths_of(&rows).first().and_then(|p| parent_folder(p)) else {
-        flash_status("Pick a result first: pasting goes into its folder");
+        flash_status("Select a result first: pasting goes into its folder");
         return;
     };
     let folder = String::from_utf16_lossy(&dest);
     let name = folder.rsplit('\\').next().unwrap_or(&folder).to_owned();
+    if cut
+        && msg_box(hwnd, &format!("Move {} into this folder?\n\n{folder}", plural(files.len(), "item")), MB_YESNO | MB_ICONQUESTION)
+            != IDYES
+    {
+        return;
+    }
     match shell::paste_into(hwnd, &files, &dest, cut) {
         shell::FileOp::Done => {
+            if cut {
+                // Like Explorer: cut files are pasted once, then the clipboard is cleared.
+                shell::clear_clipboard_files(hwnd, &files);
+            }
             sfx(Sfx::Bind);
             flash_status(&format!("{} {} into {name}", if cut { "Moved" } else { "Pasted" }, plural(files.len(), "item")));
             refresh_soon(hwnd);
@@ -3275,9 +3288,8 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
         if id == "copy" && focused == edit {
             send(edit, EM_GETSEL, &mut sel.0 as *mut u32 as usize, &mut sel.1 as *mut u32 as isize);
         }
-        // Ctrl+V in the search box pastes text, unless files were copied (then they go next to
-        // the selected result, or the top one, like Ctrl+C takes the top one).
-        let text_paste = id == "paste" && focused == edit && !shell::clipboard_has_files();
+        // Ctrl+V in the search box always pastes text (or nothing): files only paste from the list.
+        let text_paste = id == "paste" && focused == edit;
         // The Delete key can be switched off; in the search box it always deletes text.
         let del_off = id == "delete" && (!with(|a| a.settings.del_key).unwrap_or(true) || focused == edit);
         if !(focused == edit && (typing || sel.0 != sel.1)) && !text_paste && !del_off {
