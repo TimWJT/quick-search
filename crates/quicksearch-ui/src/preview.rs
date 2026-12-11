@@ -96,12 +96,17 @@ pub struct Preview {
     pub online_only: bool,
 }
 
-/// `FILE_ATTRIBUTE_OFFLINE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`:
-/// opening or reading such a file makes Windows fetch it from the cloud.
-const ONLINE_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+/// `FILE_ATTRIBUTE_OFFLINE`, `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`: reading such a file makes
+/// Windows fetch it from the cloud.
+const ONLINE_ONLY: u32 = 0x1000 | 0x40_0000;
+/// `FILE_ATTRIBUTE_RECALL_ON_OPEN` has the same bit as `FILE_ATTRIBUTE_EA` (extended attributes,
+/// set on many Git-for-Windows/MSYS files), so it only counts on a cloud placeholder, which is
+/// always a reparse point.
+const RECALL_ON_OPEN: u32 = 0x4_0000;
+const REPARSE_POINT: u32 = 0x400;
 
 pub fn is_online_only(attributes: u32) -> bool {
-    attributes & ONLINE_ONLY != 0
+    attributes & ONLINE_ONLY != 0 || (attributes & RECALL_ON_OPEN != 0 && attributes & REPARSE_POINT != 0)
 }
 
 // HBITMAP is a GDI handle, valid in any thread of the process.
@@ -246,7 +251,8 @@ mod tests {
     #[test]
     fn cloud_placeholders_are_online_only() {
         assert!(is_online_only(0x40_0020)); // RECALL_ON_DATA_ACCESS | ARCHIVE (OneDrive cloud-only)
-        assert!(is_online_only(0x4_0000)); // RECALL_ON_OPEN
+        assert!(is_online_only(0x4_0400)); // RECALL_ON_OPEN | REPARSE_POINT
+        assert!(!is_online_only(0x4_0020)); // EA | ARCHIVE: a local file with extended attributes
         assert!(is_online_only(0x1000)); // OFFLINE
         assert!(!is_online_only(0x20)); // ARCHIVE: a normal file
         assert!(!is_online_only(0x8_0020)); // PINNED | ARCHIVE: "always keep on this device"

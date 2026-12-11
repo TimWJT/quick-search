@@ -2474,7 +2474,10 @@ fn apply_batch(b: Batch) {
             if b.generation != a.generation {
                 return None;
             }
-            a.counts = counts;
+            // Counts are exact matches only: with every count 0 but rows shown, the rows are
+            // all close (typo) matches, and "All 0" over them would look broken. Show no counts.
+            let only_close = !a.rows.is_empty() && counts.iter().all(|c| *c == Some(0));
+            a.counts = if only_close { Vec::new() } else { counts };
             Some(a.hwnd)
         })
         .flatten()
