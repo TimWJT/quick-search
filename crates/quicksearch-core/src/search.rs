@@ -1,12 +1,13 @@
 //! Running a [`Query`] over an [`Index`].
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use quicksearch_proto::{Fields, Row, Sort, limits};
 use rayon::prelude::*;
 
-use crate::index::{F_DELETED, F_DIR, F_HIDDEN, F_MOVED, F_SYSTEM, Index, NONE, cmp_name};
-use crate::query::{Caches, DatePoint, Kind, Matcher, MetaFilter, MetaKind, MetaSpec, Op, Query, QueryError};
+use crate::index::{DirBits, F_DELETED, F_DIR, F_HIDDEN, F_MOVED, F_SYSTEM, Index, NONE, cmp_name};
+use crate::query::{Caches, DatePoint, Kind, Matcher, MetaFilter, MetaKind, MetaSpec, Op, Query, QueryError, Term};
 
 /// Entries per parallel chunk of the body.
 const CHUNK: usize = 1 << 15;
@@ -23,6 +24,9 @@ const FUZZY_MAX: usize = 25;
 /// tests and benchmarks.
 #[doc(hidden)]
 pub static BLOCK_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[doc(hidden)]
+/// Off: path words ending in `\\` build each path, as before [`Index::dir_bits`] (for checks).
+pub static DIR_BITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Bytes every match has in its name. With one, a search scans each chunk's names as one block
 /// for the rarest of these bytes (SIMD), instead of checking 2 million names one at a time.
@@ -287,11 +291,192 @@ fn resolve_meta(f: &MetaFilter, ctx: TimeCtx) -> ResolvedMeta {
     ResolvedMeta { kind: f.kind, negate: f.negate, lo, hi }
 }
 
+/// What a search works out once before checking names.
+pub(crate) struct Prep {
+    meta: Vec<ResolvedMeta>,
+    /// Per term: folder bits that answer it without building the path (see [`Index::dir_bits`]).
+    dirs: Vec<Option<Arc<DirBits>>>,
+}
+
 impl Index {
+    /// Folder bits for a path word that ends in `\`, like the `!"\node_modules\"` the window
+    /// adds to every search for its hidden folders.
+    fn term_dir_bits(&self, t: &Term) -> Option<Arc<DirBits>> {
+        if !t.path || !DIR_BITS.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (word, case) = match &t.m {
+            Matcher::AsciiCi(w) => (w, false),
+            Matcher::Exact(w) => (w, true),
+            _ => return None,
+        };
+        (word.len() >= 2 && word.ends_with(b"\\")).then(|| self.dir_bits(word, case))
+    }
+
     /// Runs `q`. Results come out in `sort` order; relevance puts exact and starts-with name
     /// matches first, each group in name order.
     pub fn search(&self, q: &Query, sort: Sort, offset: u32, max: u32, count_only: bool) -> Result<SearchResult, QueryError> {
         self.search_with_time(q, sort, offset, max, count_only, TimeCtx::now())
+    }
+
+    /// Checks the columns `q` and `sort` need are there and works out what every name check
+    /// shares.
+    fn prepare(&self, q: &Query, sort: Sort, time: TimeCtx) -> Result<Prep, QueryError> {
+        let needs_size = matches!(sort, Sort::SizeAsc | Sort::SizeDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Size);
+        let needs_mtime = matches!(sort, Sort::ModifiedAsc | Sort::ModifiedDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Modified);
+        let needs_ctime = matches!(sort, Sort::CreatedAsc | Sort::CreatedDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Created);
+        if (needs_size && self.size.is_none()) || (needs_mtime && self.mtime.is_none()) {
+            return Err(not_indexed());
+        }
+        if needs_ctime && self.ctime.is_none() {
+            return Err(if self.has_metadata() { ctime_disabled() } else { not_indexed() });
+        }
+        Ok(Prep {
+            meta: q.meta.iter().map(|f| resolve_meta(f, time)).map(to_stored_units).collect(),
+            // Each new word's bits take a walk over the folders; build them side by side.
+            dirs: q.terms.par_iter().map(|t| self.term_dir_bits(t)).collect(),
+        })
+    }
+
+    /// How many entries match each query, in one pass over the names for all queries that
+    /// share a gate (like the window's type filter counts, which all hold the same words).
+    pub fn count_many(&self, qs: &[Query]) -> Result<Vec<u64>, QueryError> {
+        let time = TimeCtx::now();
+        let preps = qs.iter().map(|q| self.prepare(q, Sort::NameAsc, time)).collect::<Result<Vec<_>, _>>()?;
+        let gates: Vec<Option<Gate>> = qs.iter().map(|q| self.gate(q)).collect();
+        let (chunks, pending) = self.scan_ranges();
+        let mut out = vec![0u64; qs.len()];
+        let mut done = vec![false; qs.len()];
+        for i in 0..qs.len() {
+            if done[i] {
+                continue;
+            }
+            let key = |g: &Option<Gate>| g.as_ref().map(|g| (g.needle.clone(), g.ci));
+            let group: Vec<usize> = (i..qs.len()).filter(|&k| !done[k] && key(&gates[k]) == key(&gates[i])).collect();
+            let gq: Vec<&Query> = group.iter().map(|&k| &qs[k]).collect();
+            let gp: Vec<&Prep> = group.iter().map(|&k| &preps[k]).collect();
+            for (n, &k) in self.count_group(None, &gq, &gp, gates[i].as_ref(), &chunks, &pending).into_iter().zip(&group) {
+                out[k] = n;
+                done[k] = true;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Counts for `base` plus each of `types` (the window's type filters), like `count_many` on
+    /// the texts joined, but `base` is checked once per name. `None` when joining the texts
+    /// isn't simply "both match": both have `ext:` lists (joined, they'd add up) or both a
+    /// `file:`/`folder:` (the last would win).
+    pub fn count_types(&self, base: &Query, types: &[Query]) -> Option<Result<Vec<u64>, QueryError>> {
+        let merges = |t: &Query| (base.ext_in.is_some() && t.ext_in.is_some()) || (base.kind != Kind::Any && t.kind != Kind::Any);
+        if types.iter().any(merges) {
+            return None;
+        }
+        Some((|| {
+            let time = TimeCtx::now();
+            let bp = self.prepare(base, Sort::NameAsc, time)?;
+            let preps = types.iter().map(|q| self.prepare(q, Sort::NameAsc, time)).collect::<Result<Vec<_>, _>>()?;
+            let (chunks, pending) = self.scan_ranges();
+            let tq: Vec<&Query> = types.iter().collect();
+            let tp: Vec<&Prep> = preps.iter().collect();
+            Ok(self.count_group(Some((base, &bp)), &tq, &tp, self.gate(base).as_ref(), &chunks, &pending))
+        })())
+    }
+
+    /// The sorted body in parallel chunks, and the entries added or renamed since the last
+    /// compaction (few, scanned on their own).
+    fn scan_ranges(&self) -> (Vec<(u32, u32)>, Vec<u32>) {
+        let chunks: Vec<(u32, u32)> =
+            (self.body_start..self.compacted_end).step_by(CHUNK).map(|s| (s, (s + CHUNK as u32).min(self.compacted_end))).collect();
+        let pending: Vec<u32> =
+            (self.compacted_end..self.flags.len() as u32).chain(self.moved.iter().copied()).filter(|&e| self.is_live(e)).collect();
+        (chunks, pending)
+    }
+
+    /// Counts for queries that share `gate` (every match of each holds its bytes), in one scan.
+    /// With `base`, an entry must match it first and then counts for each of `qs` it matches.
+    fn count_group(
+        &self,
+        base: Option<(&Query, &Prep)>,
+        qs: &[&Query],
+        preps: &[&Prep],
+        gate: Option<&Gate>,
+        chunks: &[(u32, u32)],
+        pending: &[u32],
+    ) -> Vec<u64> {
+        let skip = F_DELETED | F_MOVED;
+        let n = qs.len();
+        let new_state = || {
+            let caches: Vec<Caches> = base.iter().map(|b| b.0).chain(qs.iter().copied()).map(|q| q.caches()).collect();
+            (Vec::new(), caches, vec![0u64; n])
+        };
+        // After `base`, a type filter that's only `file:`/`folder:` and an `ext:` list is
+        // checked here, reading the name's extension once for all of them.
+        let fast: Vec<Option<TypeTest>> = qs.iter().map(|q| if base.is_some() { TypeTest::of(q) } else { None }).collect();
+        let test = |id: u32, (buf, caches, counts): &mut (Vec<u8>, Vec<Caches>, Vec<u64>)| {
+            let caches = match base {
+                Some((bq, bp)) => {
+                    let (first, rest) = caches.split_first_mut().unwrap();
+                    if self.matches(id, bq, bp, buf, first, false).is_none() {
+                        return;
+                    }
+                    rest
+                }
+                None => &mut caches[..],
+            };
+            let dir = self.flags[id as usize] & F_DIR != 0;
+            let mut ext: Option<Ext> = None;
+            for k in 0..n {
+                if let Some(tt) = &fast[k] {
+                    let ok = match tt.kind {
+                        Kind::Files => !dir,
+                        Kind::Folders => dir,
+                        Kind::Any => true,
+                    };
+                    let ok = ok
+                        && match &tt.exts {
+                            None => true,
+                            Some(_) if dir => false,
+                            Some(list) => match *ext.get_or_insert_with(|| Ext::of(self.name(id))) {
+                                Ext::Packed(x) => list.contains(&x),
+                                Ext::None => false,
+                                Ext::Long => self.matches(id, qs[k], preps[k], buf, &mut caches[k], false).is_some(),
+                            },
+                        };
+                    counts[k] += ok as u64;
+                    continue;
+                }
+                counts[k] += self.matches(id, qs[k], preps[k], buf, &mut caches[k], false).is_some() as u64;
+            }
+        };
+        let mut total = chunks
+            .par_iter()
+            .map_init(new_state, |st, &(s, e)| {
+                st.2.iter_mut().for_each(|c| *c = 0);
+                if let Some(g) = gate {
+                    self.gate_scan(s, e, std::slice::from_ref(g), |id| test(id, st));
+                } else {
+                    for id in s..e {
+                        if self.flags[id as usize] & skip == 0 {
+                            test(id, st);
+                        }
+                    }
+                }
+                st.2.clone()
+            })
+            .reduce(
+                || vec![0u64; n],
+                |mut a, b| {
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                    a
+                },
+            );
+        let mut st = new_state();
+        for &e in pending {
+            test(e, &mut st);
+        }
+        total.iter_mut().zip(st.2).for_each(|(x, y)| *x += y);
+        total
     }
 
     pub(crate) fn search_with_time(
@@ -303,16 +488,7 @@ impl Index {
         count_only: bool,
         time: TimeCtx,
     ) -> Result<SearchResult, QueryError> {
-        let needs_size = matches!(sort, Sort::SizeAsc | Sort::SizeDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Size);
-        let needs_mtime = matches!(sort, Sort::ModifiedAsc | Sort::ModifiedDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Modified);
-        let needs_ctime = matches!(sort, Sort::CreatedAsc | Sort::CreatedDesc) || q.meta.iter().any(|m| m.kind == MetaKind::Created);
-        if (needs_size && self.size.is_none()) || (needs_mtime && self.mtime.is_none()) {
-            return Err(not_indexed());
-        }
-        if needs_ctime && self.ctime.is_none() {
-            return Err(if self.has_metadata() { ctime_disabled() } else { not_indexed() });
-        }
-        let meta: Vec<ResolvedMeta> = q.meta.iter().map(|f| resolve_meta(f, time)).map(to_stored_units).collect();
+        let meta = self.prepare(q, sort, time)?;
 
         // Relevance: exact, starts-with, other (when there's a word to rank by), each split into
         // normal then noise. Other orders use one bucket.
@@ -332,35 +508,12 @@ impl Index {
         let gate = self.gate(q);
 
         // The sorted body, in parallel chunks, skipping tombstones and renamed entries.
-        let chunks: Vec<(u32, u32)> =
-            (self.body_start..self.compacted_end).step_by(CHUNK).map(|s| (s, (s + CHUNK as u32).min(self.compacted_end))).collect();
+        let (chunks, pending) = self.scan_ranges();
         let skip = F_DELETED | F_MOVED;
-        // Added or renamed since the last compaction: few, scanned on their own and merged in.
-        let pending: Vec<u32> =
-            (self.compacted_end..self.flags.len() as u32).chain(self.moved.iter().copied()).filter(|&e| self.is_live(e)).collect();
 
         if count_only {
-            let body: u64 = chunks
-                .par_iter()
-                .map_init(
-                    || (Vec::new(), q.caches()),
-                    |(buf, caches), &(s, e)| {
-                        if let Some(g) = &gate {
-                            let mut n = 0u64;
-                            self.gate_scan(s, e, std::slice::from_ref(g), |id| {
-                                n += self.matches(id, q, &meta, buf, caches, false).is_some() as u64
-                            });
-                            return n;
-                        }
-                        (s..e)
-                            .filter(|&id| self.flags[id as usize] & skip == 0 && self.matches(id, q, &meta, buf, caches, false).is_some())
-                            .count() as u64
-                    },
-                )
-                .sum();
-            let (mut buf, mut caches) = (Vec::new(), q.caches());
-            let tail = pending.iter().filter(|&&e| self.matches(e, q, &meta, &mut buf, &mut caches, false).is_some()).count() as u64;
-            return Ok(SearchResult { total: body + tail, entries: Vec::new() });
+            let total = self.count_group(None, &[q], &[&meta], gate.as_ref(), &chunks, &pending)[0];
+            return Ok(SearchResult { total, entries: Vec::new() });
         }
 
         // Each chunk keeps its matches in name order, split by rank.
@@ -634,7 +787,7 @@ impl Index {
     /// Names that hold the pattern's letters in order (like fzf) and pass every other part of
     /// the query, best nucleo score first, leaving out `exact`. Scans in parallel; stops
     /// collecting after [`FUZZY_CANDIDATES`] and returns at most [`FUZZY_MAX`].
-    fn fuzzy(&self, q: &Query, pattern: &str, meta: &[ResolvedMeta], chunks: &[(u32, u32)], pending: &[u32], exact: &[u32]) -> Vec<u32> {
+    fn fuzzy(&self, q: &Query, pattern: &str, meta: &Prep, chunks: &[(u32, u32)], pending: &[u32], exact: &[u32]) -> Vec<u32> {
         use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
         use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
 
@@ -767,15 +920,7 @@ impl Index {
     /// `None` if `e` doesn't match; otherwise its rank: 0 exact name, 1 starts with, 2 other.
     /// With `skip_words`, plain name words are left out (the fuzzy pass scores those itself).
     #[inline]
-    fn matches(
-        &self,
-        e: u32,
-        q: &Query,
-        meta: &[ResolvedMeta],
-        path_buf: &mut Vec<u8>,
-        caches: &mut Caches,
-        skip_words: bool,
-    ) -> Option<u8> {
+    fn matches(&self, e: u32, q: &Query, prep: &Prep, path_buf: &mut Vec<u8>, caches: &mut Caches, skip_words: bool) -> Option<u8> {
         let flags = self.flags[e as usize];
         let dir = flags & F_DIR != 0;
         match q.kind {
@@ -788,7 +933,7 @@ impl Index {
         {
             return None;
         }
-        for f in meta {
+        for f in &prep.meta {
             let ok = match f.kind {
                 MetaKind::Size => {
                     if dir {
@@ -827,8 +972,18 @@ impl Index {
         }
 
         let mut have_path = false;
-        for t in &q.terms {
+        for (t, dirs) in q.terms.iter().zip(&prep.dirs) {
             if skip_words && t.word {
+                continue;
+            }
+            if let Some(d) = dirs
+                && let p = self.parent[e as usize]
+                && p != NONE
+                && let Some(inside) = d.inside(p)
+            {
+                if inside == t.negate {
+                    return None;
+                }
                 continue;
             }
             let hay: &[u8] = if t.path {
@@ -1040,6 +1195,52 @@ fn merge_sorted(all: &mut Vec<u32>, from: usize, extra: &[u32], cmp: impl Fn(&u3
 }
 
 /// `want` is lowercase.
+/// A type filter with nothing but a kind and an `ext:` list (ASCII, up to 8 bytes each).
+struct TypeTest {
+    kind: Kind,
+    exts: Option<Vec<u64>>,
+}
+
+impl TypeTest {
+    fn of(q: &Query) -> Option<TypeTest> {
+        if !q.terms.is_empty() || !q.meta.is_empty() || q.hidden.is_some() || !q.ext_out.is_empty() {
+            return None;
+        }
+        let exts = match &q.ext_in {
+            None => None,
+            Some(list) => Some(list.iter().map(|x| pack_ext(x)).collect::<Option<Vec<u64>>>()?),
+        };
+        Some(TypeTest { kind: q.kind, exts })
+    }
+}
+
+/// A name's extension, lowercased.
+#[derive(Clone, Copy)]
+enum Ext {
+    Packed(u64),
+    /// No dot.
+    None,
+    /// Over 8 bytes or not ASCII: check it the slow way.
+    Long,
+}
+
+impl Ext {
+    fn of(name: &[u8]) -> Ext {
+        match memchr::memrchr(b'.', name) {
+            None => Ext::None,
+            Some(i) => pack_ext(&name[i + 1..]).map_or(Ext::Long, Ext::Packed),
+        }
+    }
+}
+
+/// Up to 8 ASCII bytes, lowercased, in one number (an empty extension is 0).
+fn pack_ext(x: &[u8]) -> Option<u64> {
+    if x.len() > 8 || !x.is_ascii() {
+        return None;
+    }
+    Some(x.iter().fold(0u64, |v, b| (v << 8) | b.to_ascii_lowercase() as u64))
+}
+
 fn ext_eq(ext: &[u8], want: &[u8]) -> bool {
     if ext.is_ascii() {
         ext.eq_ignore_ascii_case(want)
@@ -1188,6 +1389,51 @@ mod tests {
         // Same answers after compacting.
         ix.compact();
         assert_eq!(names(&ix, "notes", Sort::Relevance), want);
+    }
+
+    #[test]
+    fn folder_bits_match_building_each_path() {
+        use crate::index::tests::up;
+        use std::sync::atomic::Ordering::Relaxed;
+        let queries = [
+            r#"!"\node_modules\""#,
+            r#""\users\tim\""#,
+            r#""c:\""#,
+            r#"!"\tim\notes\" report"#,
+            r#"case: "\Tim\""#,
+            r#"case: "\tim\""#,
+            r#""\windows\system32\" ext:dll"#,
+            r#""s\tim\""#,
+            r#"!"\deep\""#,
+        ];
+        let check = |ix: &Index, step: &str| {
+            for text in queries {
+                let q = Query::parse(text, QueryOptions::default()).unwrap();
+                // Fast first, so the bits are built before the next change.
+                DIR_BITS.store(true, Relaxed);
+                let fast = ix.search(&q, Sort::NameAsc, 0, 1000, false).unwrap().entries;
+                DIR_BITS.store(false, Relaxed);
+                let slow = ix.search(&q, Sort::NameAsc, 0, 1000, false).unwrap().entries;
+                DIR_BITS.store(true, Relaxed);
+                assert_eq!(fast, slow, "{text} after {step}");
+            }
+        };
+        let mut ix = sample();
+        check(&ix, "load");
+        // New folders after the bits were built: past their end.
+        ix.apply(0, &[up(600, 113, "deep", true, true), up(601, 600, "x.js", false, true), up(602, 106, "deep", true, true)]);
+        ix.apply(0, &[up(603, 602, "y.js", false, true)]);
+        check(&ix, "creates");
+        ix.apply(0, &[up(113, 106, "nm2", true, false)]);
+        check(&ix, "folder rename");
+        ix.apply(0, &[up(108, 600, "Notes", true, false)]);
+        check(&ix, "folder move");
+        ix.apply(0, &[crate::index::Change::Delete { frn: 602 }, crate::index::Change::Delete { frn: 603 }]);
+        check(&ix, "delete");
+        ix.compact();
+        check(&ix, "compact");
+        let q = Query::parse(r#"!"\node_modules\""#, QueryOptions::default()).unwrap();
+        assert!(ix.search(&q, Sort::NameAsc, 0, 1000, false).unwrap().total > 10);
     }
 
     #[test]

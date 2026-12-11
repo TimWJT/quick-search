@@ -32,6 +32,13 @@ const QUERIES: &[&str] = &[
     "config !json",
 ];
 
+const HIDE: &str = r#"!hidden: !"\node_modules\" !"\.git\" !"\AppData\Local\Temp\" !"\AppData\Roaming\Microsoft\Windows\Recent\" !"\__pycache__\" !"\.venv\" !"\$Recycle.Bin\" !"\Windows\WinSxS\" !"\INetCache\""#;
+
+/// `HIDE=1`: add the window's default hide clause, like every search the window makes.
+fn with_hide(text: &str) -> String {
+    if std::env::var_os("HIDE").is_some() { format!("{text} {HIDE}") } else { text.to_owned() }
+}
+
 fn build(roots: &[String]) -> Index {
     let mut ix = Index::new();
     for root in roots {
@@ -215,11 +222,13 @@ fn main() {
         for w in words {
             for sort in [Sort::Relevance, Sort::NameAsc, Sort::SizeDesc] {
                 for fuzzy in [false, true] {
-                    let q = Query::parse(w, QueryOptions { fuzzy, ..Default::default() }).unwrap();
+                    let q = Query::parse(&with_hide(w), QueryOptions { fuzzy, ..Default::default() }).unwrap();
                     quicksearch_core::BLOCK_SCAN.store(false, Relaxed);
+                    quicksearch_core::DIR_BITS.store(false, Relaxed);
                     let old = ix.search(&q, sort, 0, 2000, false).unwrap();
                     let old_n = ix.search(&q, sort, 0, 0, true).unwrap().total;
                     quicksearch_core::BLOCK_SCAN.store(true, Relaxed);
+                    quicksearch_core::DIR_BITS.store(true, Relaxed);
                     let new = ix.search(&q, sort, 0, 2000, false).unwrap();
                     let new_n = ix.search(&q, sort, 0, 0, true).unwrap().total;
                     if old.total != new.total || old.entries != new.entries || old_n != new_n {
@@ -233,9 +242,128 @@ fn main() {
         return;
     }
 
+    if std::env::var_os("TYPING").is_some() {
+        // One keystroke in the window: the search (500 rows, fuzzy) plus the 7 type counts, with
+        // the hide clause. Before: path words build paths, counts are 7 searches. After: folder
+        // bits and one pass for the counts.
+        const TYPES: [&str; 7] = [
+            "",
+            "ext:png;jpg;jpeg;gif;webp;bmp;ico;svg;heic;tif;tiff;avif",
+            "file:",
+            "folder:",
+            "ext:pdf;doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;rtf;txt;md;csv;epub",
+            "ext:rs;ts;tsx;js;jsx;py;c;cpp;h;hpp;cs;go;java;json;toml;yaml;yml;md;html;css;ps1;sh;iss",
+            "ext:mp4;mkv;mov;avi;webm;wmv;m4v;flv",
+        ];
+        use std::sync::atomic::Ordering::Relaxed;
+        let hide = r#"!hidden: !"\node_modules\" !"\.git\" !"\AppData\Local\Temp\" !"\AppData\Roaming\Microsoft\Windows\Recent\" !"\__pycache__\" !"\.venv\" !"\$Recycle.Bin\" !"\Windows\WinSxS\" !"\INetCache\""#;
+        let fuzzy = QueryOptions { fuzzy: true, ..Default::default() };
+        let count = QueryOptions { count_only: true, fuzzy: true, ..Default::default() };
+        let mut key = |typed: &str, new: bool| {
+            quicksearch_core::DIR_BITS.store(new, Relaxed);
+            let t = Instant::now();
+            let q = Query::parse(&format!("{typed} {hide}"), fuzzy).unwrap();
+            let r = ix.search(&q, Sort::Relevance, 0, 500, false).unwrap();
+            for &e in &r.entries {
+                std::hint::black_box(ix.path(e));
+            }
+            if new {
+                let base = Query::parse(&format!("{typed} {hide}"), count).unwrap();
+                let types: Vec<Query> = TYPES.iter().map(|t| Query::parse(t, count).unwrap()).collect();
+                std::hint::black_box(ix.count_types(&base, &types));
+            } else {
+                for ty in TYPES {
+                    let q = Query::parse(&format!("{typed} {ty} {hide}"), count).unwrap();
+                    std::hint::black_box(ix.search(&q, Sort::Relevance, 0, 0, true).unwrap());
+                }
+            }
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        println!("{:<14} {:>10} {:>10} {:>8}", "typed", "before ms", "after ms", "faster");
+        let (mut sa, mut sb) = (0.0, 0.0);
+        for word in ["notepad", "report", "config.json", "screenshot"] {
+            for n in 1..=word.len() {
+                let typed = &word[..n];
+                let mut a: Vec<f64> = (0..9).map(|_| key(typed, false)).collect();
+                let mut b: Vec<f64> = (0..9).map(|_| key(typed, true)).collect();
+                a.sort_by(f64::total_cmp);
+                b.sort_by(f64::total_cmp);
+                sa += a[4];
+                sb += b[4];
+                println!("{typed:<14} {:>10.2} {:>10.2} {:>7.1}x", a[4], b[4], a[4] / b[4]);
+            }
+        }
+        println!("all keystrokes {sa:>10.1} {sb:>10.1} {:>7.1}x", sa / sb);
+        return;
+    }
+
+    if std::env::var_os("COUNTS").is_some() {
+        // The window's type filter counts: one count search each, against one pass for all.
+        const TYPES: [&str; 7] = [
+            "",
+            "ext:png;jpg;jpeg;gif;webp;bmp;ico;svg;heic;tif;tiff;avif",
+            "file:",
+            "folder:",
+            "ext:pdf;doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;rtf;txt;md;csv;epub",
+            "ext:rs;ts;tsx;js;jsx;py;c;cpp;h;hpp;cs;go;java;json;toml;yaml;yml;md;html;css;ps1;sh;iss",
+            "ext:mp4;mkv;mov;avi;webm;wmv;m4v;flv",
+        ];
+        println!("{:<14} {:>10} {:>10} {:>10}", "typed", "each ms", "one ms", "types ms");
+        let (mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0);
+        for w in ["n", "no", "not", "note", "notep", "notepad", "e", "re", "report", "zzzzzz_no_such", "ext:pdf", "*.dll"] {
+            let qs: Vec<Query> = TYPES
+                .iter()
+                .map(|t| {
+                    Query::parse(&with_hide(&format!("{w} {t}")), QueryOptions { count_only: true, fuzzy: true, ..Default::default() })
+                        .unwrap()
+                })
+                .collect();
+            let base = Query::parse(&with_hide(w), QueryOptions { count_only: true, fuzzy: true, ..Default::default() }).unwrap();
+            let types: Vec<Query> = TYPES.iter().map(|t| Query::parse(t, QueryOptions::default()).unwrap()).collect();
+            let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut ta, mut tb, mut tc) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..15 {
+                let t = Instant::now();
+                c = ix.count_types(&base, &types).map(|r| r.unwrap()).unwrap_or_default();
+                tc.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = Instant::now();
+                a = qs.iter().map(|q| ix.search(q, Sort::Relevance, 0, 0, true).unwrap().total).collect();
+                ta.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = Instant::now();
+                b = ix.count_many(&qs).unwrap();
+                tb.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            assert_eq!(a, b, "{w}");
+            if !c.is_empty() {
+                assert_eq!(a, c, "{w} types");
+            }
+            ta.sort_by(f64::total_cmp);
+            tb.sort_by(f64::total_cmp);
+            tc.sort_by(f64::total_cmp);
+            s1 += ta[7];
+            s2 += tb[7];
+            s3 += tc[7];
+            println!("{w:<14} {:>10.2} {:>10.2} {:>10.2}", ta[7], tb[7], tc[7]);
+        }
+        println!("sum            {s1:>10.2} {s2:>10.2} {s3:>10.2}");
+        return;
+    }
+
     if std::env::var_os("OLD").is_some() {
         // Check each name one at a time, as before the block scan.
         quicksearch_core::BLOCK_SCAN.store(false, std::sync::atomic::Ordering::Relaxed);
+        quicksearch_core::DIR_BITS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    {
+        // The first search builds the folder bits for the hide clause.
+        let q0 = Query::parse("notepad", QueryOptions::default()).unwrap();
+        let t = Instant::now();
+        let _ = ix.search(&q0, Sort::Relevance, 0, 100, false).unwrap();
+        eprintln!("first plain search {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let q = Query::parse(&with_hide("notepad"), QueryOptions::default()).unwrap();
+        let t = Instant::now();
+        let _ = ix.search(&q, Sort::Relevance, 0, 100, false).unwrap();
+        eprintln!("first search {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
     }
     let runs = 25;
     println!("{:<28} {:>10} {:>8} {:>8}", "query", "matches", "p50 ms", "min ms");
@@ -243,7 +371,7 @@ fn main() {
     for text in QUERIES {
         // The window searches with fuzzy on (its default).
         let fuzzy = std::env::var_os("FUZZY").is_some();
-        let q = Query::parse(text, QueryOptions { fuzzy, ..Default::default() }).unwrap();
+        let q = Query::parse(&with_hide(text), QueryOptions { fuzzy, ..Default::default() }).unwrap();
         let mut times = Vec::new();
         let mut total = 0;
         let cold = std::env::var_os("COLD").is_some();

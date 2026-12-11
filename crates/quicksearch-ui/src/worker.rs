@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use quicksearch_client::frecency::{self, Frecency};
 use quicksearch_client::{ClientError, Conn, pin};
-use quicksearch_proto::{Fields, QueryRequest, Row};
+use quicksearch_proto::{CountsRequest, ErrorCode, Fields, QueryRequest, Row};
 
 /// Rows fetched per page; more are fetched as the list scrolls.
 pub const PAGE: u32 = 500;
@@ -17,9 +17,9 @@ const RECENT: usize = 50;
 
 #[derive(Debug)]
 pub enum Job {
-    /// A new search. `req.offset` is 0. After its rows are sent, each of `counts` is counted
-    /// (one search text per type filter) unless a newer job comes in first.
-    Query { generation: u64, req: QueryRequest, counts: Vec<String> },
+    /// A new search. `req.offset` is 0. After its rows are sent, the type filter `counts` are
+    /// counted unless a newer job comes in first.
+    Query { generation: u64, req: QueryRequest, counts: Option<CountsRequest> },
     /// The next page of the current search, from `req.offset`.
     More { generation: u64, req: QueryRequest },
     /// The search box is empty: list recently opened files.
@@ -99,48 +99,71 @@ fn run(rx: Receiver<Job>, done: &Mutex<VecDeque<Batch>>, wake: &dyn Fn()) {
         let Some(job) = search_job else {
             continue;
         };
-        let mut count_texts = Vec::new();
+        let mut count_req = None;
         let batch = match job {
             Job::Opened(_) => continue,
             Job::Recent { generation } => recent(&table, generation),
             Job::Query { generation, req, counts } => {
-                count_texts = counts;
+                count_req = counts;
                 search(&mut conn, &table, generation, &req, false)
             }
             Job::More { generation, req } => search(&mut conn, &table, generation, &req, true),
         };
         let generation = batch.generation;
         let ok = batch.error.is_none();
-        let base = QueryRequest { max: 0, ..Default::default() };
         done.lock().unwrap().push_back(batch);
         wake();
-        if !ok || count_texts.is_empty() {
+        let Some(creq) = count_req.filter(|_| ok) else {
             continue;
-        }
-        let mut counts = Vec::with_capacity(count_texts.len());
-        for text in count_texts {
-            // A newer search beats finishing the counts for this one.
-            if let Ok(next) = rx.try_recv() {
-                match next {
-                    Job::Opened(p) => record(&mut table, table_path.as_deref(), &p),
-                    newer => {
+        };
+        // One request for all counts; an older service doesn't know it, so count one at a time.
+        let counts = match conn.as_mut().map(|c| c.counts(&creq)) {
+            Some(Ok(n)) => n.into_iter().map(Some).collect(),
+            Some(Err(ClientError::Service(e))) if e.code == ErrorCode::BadRequest => {
+                match count_each(&mut conn, &creq, &rx, &mut table, table_path.as_deref()) {
+                    Ok(c) => c,
+                    Err(newer) => {
                         pending = Some(newer);
-                        break;
+                        continue;
                     }
                 }
             }
-            let req = QueryRequest {
-                text,
-                options: quicksearch_proto::QueryOptions { count_only: true, fuzzy: true, ..Default::default() },
-                ..base.clone()
-            };
-            counts.push(conn.as_mut().and_then(|c| c.query(&req, |_| Ok(())).ok()).map(|h| h.total));
-        }
+            Some(Err(ClientError::Service(_))) => vec![None; creq.types.len()],
+            _ => {
+                conn = None; // reconnect on the next search
+                vec![None; creq.types.len()]
+            }
+        };
         if pending.is_none() {
             done.lock().unwrap().push_back(Batch { generation, counts: Some(counts), ..Default::default() });
             wake();
         }
     }
+}
+
+/// Counts each type filter with its own search (services before the counts request). Stops at
+/// a newer search and hands it back.
+fn count_each(
+    conn: &mut Option<Conn>,
+    creq: &CountsRequest,
+    rx: &Receiver<Job>,
+    table: &mut Frecency,
+    table_path: Option<&std::path::Path>,
+) -> Result<Vec<Option<u64>>, Job> {
+    let mut counts = Vec::with_capacity(creq.types.len());
+    for t in &creq.types {
+        // A newer search beats finishing the counts for this one.
+        if let Ok(next) = rx.try_recv() {
+            match next {
+                Job::Opened(p) => record(table, table_path, &p),
+                newer => return Err(newer),
+            }
+        }
+        let req =
+            QueryRequest { text: format!("{} {t}", creq.base).trim().to_owned(), max: 0, options: creq.options, ..Default::default() };
+        counts.push(conn.as_mut().and_then(|c| c.query(&req, |_| Ok(())).ok()).map(|h| h.total));
+    }
+    Ok(counts)
 }
 
 fn record(table: &mut Frecency, path: Option<&std::path::Path>, opened: &[u8]) {

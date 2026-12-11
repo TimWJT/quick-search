@@ -159,6 +159,16 @@ impl Conn {
         }
     }
 
+    /// One count per type text, in one request (see [`Request::Counts`]). An older service
+    /// answers `ClientError::Service` with [`ErrorCode::BadRequest`].
+    pub fn counts(&mut self, c: &quicksearch_proto::CountsRequest) -> Result<Vec<u64>, ClientError> {
+        self.send(&Request::Counts(c.clone()))?;
+        match self.recv()? {
+            Response::Counts(n) if n.len() == c.types.len() => Ok(n),
+            r => Err(ClientError::Protocol(format!("expected counts, got {r:?}"))),
+        }
+    }
+
     /// Runs a query, handing each row to `row` as it arrives. Returns the header.
     pub fn query(
         &mut self,

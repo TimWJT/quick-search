@@ -83,8 +83,6 @@ const UPDATE_INIT_DELAY_MS: u32 = 30_000;
 const UPDATE_DAILY_MS: u32 = 24 * 60 * 60 * 1000;
 const TOAST_MS: u32 = 2_000;
 
-/// Wait this long after the last keystroke before searching (a query takes a few ms).
-const TYPE_DELAY_MS: u32 = 15;
 /// Wait this long after the selection moves before building a preview (arrow-key scrolling).
 const PREVIEW_DELAY_MS: u32 = 60;
 
@@ -2417,14 +2415,17 @@ fn start_search(hwnd: HWND) {
             a.counts.clear();
             a.worker.send(Job::Recent { generation: a.generation });
         } else {
+            let hide = hide_clause(&a.settings);
             let counts = if a.settings.type_counts && !base.is_empty() {
-                type_row(&a.settings).iter().map(|f| combine(&[&base, f.query_clause()])).collect()
+                Some(quicksearch_proto::CountsRequest {
+                    base: combine(&[&base, &hide]),
+                    options: QueryOptions { count_only: true, fuzzy: true, ..Default::default() },
+                    types: type_row(&a.settings).iter().map(|f| f.query_clause().to_owned()).collect(),
+                })
             } else {
                 a.counts.clear();
-                Vec::new()
+                None
             };
-            let hide = hide_clause(&a.settings);
-            let counts = counts.into_iter().map(|t: String| combine(&[&t, &hide])).collect();
             a.req = QueryRequest {
                 text: combine(&[&text, &hide]),
                 offset: 0,
@@ -3838,7 +3839,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.search_due = true;
                         a.open_pending = None;
                     });
-                    SetTimer(Some(hwnd), TIMER_SEARCH, TYPE_DELAY_MS, None);
+                    // Search on every keystroke: a search takes a few ms, and the search thread
+                    // skips any that a newer one replaced before it started.
+                    let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
+                    start_search(hwnd);
                     if let Some(well) = with(|a| a.chrome.search_well) {
                         let _ = InvalidateRect(Some(hwnd), Some(&well), false);
                     }

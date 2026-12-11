@@ -101,3 +101,42 @@ The first search after a quiet spell can still take ~16 ms while the CPU wakes u
 
 **10x less memory isn't possible without losing features.** The unique name bytes alone are 30 MB; 10x would be ~15 MB in total. What's left, biggest first: size 11.4, record maps ~9+, name_off 9.1, parent 9.1, mtime 9.1, date created 9.1 (already switchable off), name_len 4.6 (u8 would save 2.3), flags 2.3. Front-coding names would reach ~17 MB but would stop the block scan.
 
+
+## Third pass: what a keystroke in the window costs (2026-12-11, late)
+
+The earlier numbers timed bare searches. The window's real keystroke is different: every search carries the hide clause (`!hidden:` plus 9 `!"\folder\"` words for node_modules, .git, Temp…), then 7 count searches for the type filters, then pin checks, after a 15 ms typing delay. Measured against the installed service (`crates/quicksearch-client/examples/keystroke.rs`), typing "n" cost ~400 ms and "no" ~55 ms.
+
+### What was slow
+
+1. **Path words built a full path for every name that passed the words.** "n" built ~1.1M paths, 9 words each.
+2. **7 count searches per keystroke**, each a full scan, each checking extensions against 10–20 names one by one.
+3. **Pin checks** confirmed each recently opened file with a search in folder-path order, which sorts every folder (~17 ms each).
+4. The **15 ms typing delay** was longer than most searches.
+
+### What changed
+
+- **Folder bits** (`Index::dir_bits`, `DirBits`): a path word that ends in `\` can only end at a folder boundary, so "is it in this entry's path" = "is it in its parent folder's path + `\`". One walk over the folders (a few ms, the 9 words in parallel, ~21 ms on first use) gives a bit per folder; a name then needs one lookup instead of a path. Cached per word; kept when folders are created or deleted (new folders are past the end and fall back to building the path), dropped on folder renames/moves and compaction. `DIR_BITS` switches it off for checks.
+- **Counts in one request** (`Request::Counts`, `Index::count_types`): base text (words + hide) is checked once per name, then each type filter is a kind check plus one extension lookup (`TypeTest`, extensions packed into a u64). Falls back to `count_many` (one scan for all joined texts) when joining changes meaning (two `ext:` lists or two kinds), and the window falls back to one search per type on an older service (`BadRequest`). No protocol version bump: it's a new request tag.
+- **Pin check** searches with the file name as a name word (block scan) in name order, 16 rows, instead of folder-path order.
+- **No typing delay**: the window searches on each keystroke; the search thread already drops searches a newer one replaced.
+
+### Results (engine, real 2.29M index, hide clause on, `TYPING=1`)
+
+Search (500 rows) + 7 type counts per keystroke, median of 9:
+
+| Typed | Before ms | After ms | Faster |
+|---|---|---|---|
+| n | 334 | 14.4 | 23x |
+| s | 367 | 14.7 | 25x |
+| re | 110 | 7.1 | 16x |
+| co | 106 | 6.0 | 18x |
+| con | 56 | 4.4 | 13x |
+| notepad | 6.0 | 1.6 | 3.7x |
+| config.json | 6.8 | 1.6 | 4.2x |
+| all 34 keystrokes of 4 words | 1914 | 143 | 13.4x |
+
+Plus 15 ms less delay per keystroke, and pin checks 52 → 2.5 ms on "n" (3 pins). Bare searches with the hide clause (`HIDE=1 FUZZY=1`): sum of 17 queries 478 → 57 ms.
+
+Checks: `HIDE=1 CHECK=1` 0 mismatches (folder bits and block scan off vs on, 50 queries × 3 sorts × fuzzy on/off); `COUNTS=1` asserts the three count methods agree; new tests `folder_bits_match_building_each_path` (creates, renames, moves, deletes, compaction) and counts-vs-joined-searches over the real pipe; fmt, clippy `-D warnings`, all tests pass.
+
+Left: the first keystroke after a folder rename rebuilds the bits (~21 ms); `noise` and `folder_rank` are still rebuilt after any folder create (~15 ms on the next search).

@@ -14,7 +14,22 @@ pub enum Request {
     Status,
     /// Run a search.
     Query(QueryRequest),
+    /// Count matches for `base` joined with each of `types` (the window's type filter counts),
+    /// in one pass. Answered with [`Response::Counts`]. Added without a version bump: an older
+    /// service answers [`ErrorCode::BadRequest`] and the client counts one search at a time.
+    Counts(CountsRequest),
 }
+
+/// See [`Request::Counts`]. Each count is for the text `base` + space + one of `types`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CountsRequest {
+    pub base: String,
+    pub options: QueryOptions,
+    pub types: Vec<String>,
+}
+
+/// At most this many texts in one [`CountsRequest`].
+pub const MAX_COUNTS: usize = 32;
 
 /// A search. `text` uses the syntax in `QUERY-SYNTAX.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +147,7 @@ impl std::ops::BitOr for Fields {
 
 const REQ_STATUS: u8 = 1;
 const REQ_QUERY: u8 = 2;
+const REQ_COUNTS: u8 = 3;
 
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
@@ -147,6 +163,15 @@ impl Request {
                 e.u8(q.sort as u8);
                 e.u8(q.options.to_bits());
                 e.u8(q.fields.0);
+            }
+            Request::Counts(c) => {
+                e.u8(REQ_COUNTS);
+                e.str(&c.base);
+                e.u8(c.options.to_bits());
+                e.u32(c.types.len() as u32);
+                for t in &c.types {
+                    e.str(t);
+                }
             }
         }
         e.finish()
@@ -174,6 +199,19 @@ impl Request {
                 }
                 Request::Query(QueryRequest { text, offset, max, sort, options, fields: Fields(fields) })
             }
+            REQ_COUNTS => {
+                let base = d.str("query text", MAX_QUERY_BYTES)?.to_owned();
+                let options = QueryOptions::from_bits(d.u8()?)?;
+                let n = d.u32()? as usize;
+                if n > MAX_COUNTS {
+                    return Err(WireError::TooLarge { field: "counts", len: n, max: MAX_COUNTS });
+                }
+                let mut types = Vec::with_capacity(n);
+                for _ in 0..n {
+                    types.push(d.str("query text", MAX_QUERY_BYTES)?.to_owned());
+                }
+                Request::Counts(CountsRequest { base, options, types })
+            }
             t => {
                 return Err(WireError::BadValue { field: "request", value: t as u32 });
             }
@@ -194,6 +232,8 @@ pub enum Response {
     Rows(Vec<Row>),
     End,
     Error(ErrorReply),
+    /// One total per text of a [`Request::Counts`], in order.
+    Counts(Vec<u64>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +369,7 @@ const RES_HEADER: u8 = 2;
 const RES_ROWS: u8 = 3;
 const RES_END: u8 = 4;
 const RES_ERROR: u8 = 5;
+const RES_COUNTS: u8 = 6;
 
 const ROW_DIR: u8 = 1;
 const ROW_SIZE: u8 = 2;
@@ -374,6 +415,13 @@ impl Response {
                 e.u16(err.code.to_u16());
                 e.str(&err.message);
             }
+            Response::Counts(c) => {
+                e.u8(RES_COUNTS);
+                e.u32(c.len() as u32);
+                for &n in c {
+                    e.u64(n);
+                }
+            }
         }
         e.finish()
     }
@@ -411,6 +459,17 @@ impl Response {
                 Response::Rows(rows)
             }
             RES_END => Response::End,
+            RES_COUNTS => {
+                let n = d.u32()? as usize;
+                if n > MAX_COUNTS {
+                    return Err(WireError::TooLarge { field: "counts", len: n, max: MAX_COUNTS });
+                }
+                let mut c = Vec::with_capacity(n);
+                for _ in 0..n {
+                    c.push(d.u64()?);
+                }
+                Response::Counts(c)
+            }
             RES_ERROR => Response::Error(ErrorReply {
                 code: ErrorCode::from_u16(d.u16()?),
                 message: d.str("error message", MAX_TEXT_BYTES)?.to_owned(),
@@ -533,6 +592,12 @@ mod tests {
                 options: QueryOptions { match_case: true, match_path: false, regex: true, count_only: true, fuzzy: true },
                 fields: Fields::SIZE | Fields::MODIFIED,
             }),
+            Request::Counts(CountsRequest::default()),
+            Request::Counts(CountsRequest {
+                base: "notes !hidden:".into(),
+                options: QueryOptions { fuzzy: true, ..Default::default() },
+                types: vec![String::new(), "folder:".into(), "ext:png;jpg".into()],
+            }),
         ];
         for r in reqs {
             assert_eq!(Request::decode(&r.encode()).unwrap(), r);
@@ -544,6 +609,8 @@ mod tests {
         let mut lone = Vec::new();
         wtf8::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800], &mut lone);
         let resps = [
+            Response::Counts(vec![]),
+            Response::Counts(vec![0, 7, u64::MAX]),
             Response::Status(StatusReply {
                 service_version: "0.1.0".into(),
                 volumes: vec![

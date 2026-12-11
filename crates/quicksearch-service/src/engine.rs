@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use quicksearch_core::win::{self, DriveStart, Watcher};
 use quicksearch_core::{Index, Query};
 use quicksearch_proto::{
-    ErrorCode, ErrorReply, QueryHeader, QueryRequest, Response, RowBatcher, StatusReply, VolumeState, VolumeStatus, limits,
+    CountsRequest, ErrorCode, ErrorReply, QueryHeader, QueryOptions, QueryRequest, Response, RowBatcher, StatusReply, VolumeState,
+    VolumeStatus, limits,
 };
 
 use crate::log;
@@ -278,6 +279,43 @@ impl Engine {
 
     /// Runs a query and returns every frame body to send, in order. Built under the read lock
     /// and sent after it's released, so a slow client never holds up the watcher.
+    /// The window's type filter counts in one pass: see [`quicksearch_proto::Request::Counts`].
+    pub fn counts(&self, r: &CountsRequest) -> Reply {
+        let err = |code, message: String| Reply::small(vec![Response::Error(ErrorReply { code, message }).encode()]);
+        if !self.ready.load(Ordering::SeqCst) {
+            return err(ErrorCode::NotReady, "Quick Search is still reading the drives. Try again in a few seconds.".into());
+        }
+        let options = QueryOptions { count_only: true, ..r.options };
+        let parse = |t: &str| Query::parse(t, options).map_err(|e| err(ErrorCode::BadQuery, e.to_string()));
+        let joined = |t: &String| if t.trim().is_empty() { r.base.clone() } else { format!("{} {t}", r.base) };
+        if r.types.iter().map(joined).any(|t| t.len() > limits::MAX_QUERY_BYTES) {
+            return err(ErrorCode::QueryTooLong, format!("the query is over {} bytes", limits::MAX_QUERY_BYTES));
+        }
+        let base = match parse(&r.base) {
+            Ok(q) => q,
+            Err(e) => return e,
+        };
+        let types = match r.types.iter().map(|t| parse(t)).collect::<Result<Vec<_>, _>>() {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let ix = self.index.read().unwrap();
+        // A regex option reads each whole text as one pattern: only joining keeps that meaning.
+        let split = if options.regex { None } else { ix.count_types(&base, &types) };
+        let got = match split {
+            Some(got) => got,
+            // Joining the texts changes what they mean (see `count_types`): count them joined.
+            None => match r.types.iter().map(|t| parse(&joined(t))).collect::<Result<Vec<_>, _>>() {
+                Ok(qs) => ix.count_many(&qs),
+                Err(e) => return e,
+            },
+        };
+        match got {
+            Ok(c) => Reply::small(vec![Response::Counts(c).encode()]),
+            Err(e) => err(ErrorCode::BadQuery, e.to_string()),
+        }
+    }
+
     pub fn query(&self, r: &QueryRequest) -> Reply {
         let err = |code, message: String| Reply::small(vec![Response::Error(ErrorReply { code, message }).encode()]);
         if !self.ready.load(Ordering::SeqCst) {

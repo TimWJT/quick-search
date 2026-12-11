@@ -43,6 +43,9 @@ pub fn pinned(conn: &mut Conn, table: &Frecency, r: &QueryRequest, page: &[Row])
     Ok(out)
 }
 
+/// Rows asked for when confirming a pin (see [`confirm`]).
+const CONFIRM_ROWS: u32 = 16;
+
 /// Asks the service whether `path` matches `r`. `Ok(None)`: it doesn't, or it's gone.
 fn confirm(conn: &mut Conn, r: &QueryRequest, path: &[u8]) -> Result<Option<Row>, ClientError> {
     let Ok(p) = std::str::from_utf8(path) else {
@@ -52,10 +55,16 @@ fn confirm(conn: &mut Conn, r: &QueryRequest, path: &[u8]) -> Result<Option<Row>
         return Ok(None);
     }
     let mut q = r.clone();
-    q.text = format!("\"{p}\" {}", r.text);
-    // PathAsc guarantees the exact path `p` sorts before any longer descendant path `p\...`.
-    q.sort = Sort::PathAsc;
-    q.max = 1;
+    // The name as a name word lets the service scan names for it (fast) before it builds any
+    // path; the path word then keeps only `p` and what's inside it. Name order (not path
+    // order, which sorts every folder first) puts the names equal to it first: `p` is among
+    // the first few unless many entries inside `p` share its name.
+    let name = p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(p);
+    // A leading `!` would make the word a "leave out" word: use the path word alone then.
+    q.text =
+        if name.is_empty() || name.starts_with('!') { format!("\"{p}\" {}", r.text) } else { format!("\"{name}\" \"{p}\" {}", r.text) };
+    q.sort = Sort::NameAsc;
+    q.max = CONFIRM_ROWS;
     q.offset = 0;
     q.options.fuzzy = false;
     let mut found = None;

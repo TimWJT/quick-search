@@ -249,6 +249,7 @@ fn serve(mut f: File, engine: &Engine, deadline: &AtomicU64, epoch: Instant) {
         let reply = match Request::decode(&buf) {
             Ok(Request::Status) => Reply::small(vec![Response::Status(engine.status()).encode()]),
             Ok(Request::Query(q)) => engine.query(&q),
+            Ok(Request::Counts(c)) => engine.counts(&c),
             Err(e) => {
                 let (code, message) = match &e {
                     WireError::VersionMismatch { got, want } => {
@@ -341,7 +342,7 @@ mod tests {
         loop {
             assert!(read_frame(f, &mut buf).unwrap());
             let r = Response::decode(&buf).unwrap();
-            let last = matches!(r, Response::End | Response::Status(_) | Response::Error(_));
+            let last = matches!(r, Response::End | Response::Status(_) | Response::Error(_) | Response::Counts(_));
             out.push(r);
             if last {
                 return out;
@@ -379,6 +380,21 @@ mod tests {
         let rows: usize = rs.iter().map(|r| if let Response::Rows(v) = r { v.len() } else { 0 }).sum();
         assert_eq!(rows, 5000);
         assert!(rs.len() > 3);
+
+        // Type filter counts in one request match counting each joined text, including texts
+        // that can't be split (two ext: lists, two kinds).
+        for base in ["file", "notes", "file ext:txt", "folder: users", "regex:^file1"] {
+            let types: Vec<String> = ["", "folder:", "file:", "ext:txt;md", "!ext:txt"].iter().map(|t| t.to_string()).collect();
+            let c = quicksearch_proto::CountsRequest { base: base.into(), options: QueryOptions::default(), types: types.clone() };
+            let rs = ask(&mut a, &Request::Counts(c).encode());
+            let [Response::Counts(got)] = &rs[..] else { panic!("{rs:?}") };
+            for (t, &n) in types.iter().zip(got) {
+                let text = format!("{base} {t}");
+                let q = QueryRequest { text, options: QueryOptions { count_only: true, ..Default::default() }, ..Default::default() };
+                let rs = ask(&mut a, &Request::Query(q).encode());
+                assert!(matches!(&rs[..], [Response::QueryHeader(h), Response::End] if h.total == n), "{base} + {t}: {n} vs {rs:?}");
+            }
+        }
 
         // Count only, a bad query, a bad version, garbage.
         let q =

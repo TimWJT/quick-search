@@ -191,6 +191,30 @@ pub struct Index {
     /// names as one block, to pick the rarest byte of the word; it only steers speed, so it is
     /// rebuilt at compaction, not on every change.
     pub(crate) byte_freq: std::sync::OnceLock<Box<[u64; 256]>>,
+    /// Folder bits for path words like `\node_modules\`, keyed by (word, match case); see
+    /// [`Index::dir_bits`]. Reset with `noise` on any folder change.
+    pub(crate) path_bits: std::sync::Mutex<PathBitsCache>,
+}
+
+/// (word, match case) → its folder bits.
+pub(crate) type PathBitsCache = HashMap<(Vec<u8>, bool), std::sync::Arc<DirBits>>;
+
+/// One bit per entry (the first `len`), set for folders whose path with a `\` added at the end
+/// contains a word that itself ends in `\`.
+#[derive(Debug)]
+pub(crate) struct DirBits {
+    pub(crate) len: usize,
+    pub(crate) bits: Vec<u64>,
+}
+
+impl DirBits {
+    /// `Some(true)` if the path of an entry inside folder `p` contains the word; `None` if
+    /// `p` is newer than these bits.
+    #[inline]
+    pub(crate) fn inside(&self, p: u32) -> Option<bool> {
+        let i = p as usize;
+        (i < self.len).then(|| (self.bits[i / 64] >> (i % 64)) & 1 != 0)
+    }
 }
 
 /// What a caller needs to know about one volume.
@@ -531,7 +555,7 @@ impl Index {
                 self.volumes[vol].entries += 1;
                 self.live += 1;
                 if attrs & F_DIR != 0 {
-                    self.reset_folder_caches();
+                    self.reset_folder_ranks();
                 }
                 final_ids.push(id);
                 changed = true;
@@ -561,8 +585,10 @@ impl Index {
         let i = e as usize;
         let mut changed = false;
         if self.flags[i] & ATTR_FLAGS != attrs {
-            if (self.flags[i] | attrs) & F_DIR != 0 {
+            if (self.flags[i] ^ attrs) & F_DIR != 0 {
                 self.reset_folder_caches();
+            } else if attrs & F_DIR != 0 {
+                self.reset_folder_ranks();
             }
             self.flags[i] = (self.flags[i] & !ATTR_FLAGS) | attrs;
             changed = true;
@@ -608,7 +634,7 @@ impl Index {
             self.volumes[vol].entries += 1;
             self.live += 1;
             if attrs & F_DIR != 0 {
-                self.reset_folder_caches();
+                self.reset_folder_ranks();
             }
             return true;
         }
@@ -659,7 +685,7 @@ impl Index {
             return;
         }
         if self.flags[i] & F_DIR != 0 {
-            self.reset_folder_caches();
+            self.reset_folder_ranks();
         }
         self.flags[i] |= F_DELETED;
         let vol = self.vol_of(e);
@@ -915,10 +941,98 @@ impl Index {
         true
     }
 
-    /// Drops what's derived from folder names and parents. Called on any folder change.
+    /// Drops what's derived from folder names and parents. Called when a folder is renamed or
+    /// moved, or entries are renumbered.
     pub(crate) fn reset_folder_caches(&mut self) {
+        self.reset_folder_ranks();
+        self.path_bits = Default::default();
+    }
+
+    /// Called when a folder is created or deleted. Folder paths stay valid then: a new folder
+    /// is past the end of every [`DirBits`] (so its entries build their paths), and a deleted
+    /// one is never searched.
+    pub(crate) fn reset_folder_ranks(&mut self) {
         self.folder_rank = std::sync::OnceLock::new();
         self.noise = std::sync::OnceLock::new();
+    }
+
+    /// See [`DirBits`]. `word` ends in `\` and is lowercase ASCII unless `case`. A match in an
+    /// entry's path can't end inside its name (names have no `\`), so it ends at the `\` after
+    /// some folder: the entry's path contains `word` exactly when its parent's bit is set.
+    /// Each folder's bit is its parent's bit or "its path + `\` ends with `word`", so one walk
+    /// over the folders (a few ms) answers it for every entry, and the result is kept.
+    pub(crate) fn dir_bits(&self, word: &[u8], case: bool) -> std::sync::Arc<DirBits> {
+        let key = (word.to_vec(), case);
+        if let Some(b) = self.path_bits.lock().unwrap().get(&key) {
+            return b.clone();
+        }
+        let n = self.flags.len();
+        // 0 unknown, 1 no, 2 yes, 3 visiting (breaks parent cycles)
+        let mut state = vec![0u8; n];
+        let mut stack = Vec::new();
+        for e in 0..n as u32 {
+            if self.flags[e as usize] & F_DIR == 0 || state[e as usize] != 0 {
+                continue;
+            }
+            let mut x = e;
+            loop {
+                let i = x as usize;
+                if state[i] != 0 {
+                    break;
+                }
+                state[i] = 3;
+                stack.push(x);
+                match self.parent[i] {
+                    NONE => break,
+                    p => x = p,
+                }
+            }
+            while let Some(x) = stack.pop() {
+                let p = self.parent[x as usize];
+                let up = p != NONE && state[p as usize] == 2;
+                state[x as usize] = if up || self.dir_ends_with(x, word, case) { 2 } else { 1 };
+            }
+        }
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        for (i, &s) in state.iter().enumerate() {
+            if s == 2 {
+                bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        let b = std::sync::Arc::new(DirBits { len: n, bits });
+        let mut cache = self.path_bits.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, b.clone());
+        b
+    }
+
+    /// True if folder `x`'s path with a `\` at the end ends with `word`, read from the end
+    /// up the parents, so only as many names as `word` covers.
+    fn dir_ends_with(&self, x: u32, word: &[u8], case: bool) -> bool {
+        // Bytes of `word` still to match, from its end.
+        let mut k = word.len();
+        let mut cur = x;
+        for _ in 0..256 {
+            let name = self.name(cur);
+            // A volume root's path is `C:\` whether or not its stored name ends in `\`.
+            let sep: &[u8] = if name.ends_with(b"\\") { b"" } else { b"\\" };
+            for &b in sep.iter().chain(name.iter().rev()) {
+                if k == 0 {
+                    return true;
+                }
+                k -= 1;
+                if word[k] != if case { b } else { b.to_ascii_lowercase() } {
+                    return false;
+                }
+            }
+            match self.parent[cur as usize] {
+                NONE => return k == 0,
+                p => cur = p,
+            }
+        }
+        false
     }
 
     /// True if `e` is in a noise location (or is one): see [`NOISE_NAMES`] and
