@@ -16,6 +16,9 @@ use crate::log;
 
 /// Save the snapshot this often while changes keep coming.
 const SAVE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// With no search for this long, the service hands its memory back to Windows (see
+/// [`Engine::maybe_trim`]), and again every this long while it stays idle.
+pub const IDLE_TRIM: Duration = Duration::from_secs(10 * 60);
 /// Replies are built in full before they're sent (so a slow client never holds the index
 /// lock). A reply may grow to this size freely; past it, it needs one of [`BIG_SLOTS`].
 pub const SMALL_REPLY: usize = 8 << 20;
@@ -23,6 +26,14 @@ pub const SMALL_REPLY: usize = 8 << 20;
 /// million-row reply is about 175 MB, so all clients together hold at most about
 /// 32 × 8 MB + 2 × 200 MB instead of growing without bound. Past it a query gets `NotReady`.
 pub const BIG_SLOTS: usize = 2;
+
+/// Asks Windows to move this process's memory out of RAM. Nothing is lost: pages come back
+/// from the page file (or the exe) as they're touched.
+fn trim_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: our own process; (-1, -1) means "empty the working set".
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
 
 /// The frames of one reply. Holds a big-reply slot, if it took one, until it's dropped.
 #[derive(Debug)]
@@ -68,6 +79,10 @@ pub struct Engine {
     /// Big-reply slots in use (see [`BIG_SLOTS`]).
     big_replies: Arc<AtomicUsize>,
     small_reply: usize,
+    /// When the last search or count came in.
+    last_used: Mutex<Instant>,
+    /// When memory was last handed back, if not used since.
+    trimmed: Mutex<Option<Instant>>,
 }
 
 impl Engine {
@@ -98,6 +113,8 @@ impl Engine {
             saved_at: Mutex::new((0, Instant::now())),
             big_replies: Arc::default(),
             small_reply: SMALL_REPLY,
+            last_used: Mutex::new(Instant::now()),
+            trimmed: Mutex::new(None),
         })
     }
 
@@ -120,6 +137,8 @@ impl Engine {
             saved_at: Mutex::new((0, Instant::now())),
             big_replies: Arc::default(),
             small_reply,
+            last_used: Mutex::new(Instant::now()),
+            trimmed: Mutex::new(None),
         })
     }
 
@@ -201,18 +220,44 @@ impl Engine {
         self.stopping.load(Ordering::SeqCst)
     }
 
+    fn used(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+        *self.trimmed.lock().unwrap() = None;
+    }
+
+    /// After [`IDLE_TRIM`] with no search, moves the index out of RAM (Windows pages it out and
+    /// brings pages back as the next search touches them), so an idle service shows a few MB
+    /// in Task Manager instead of ~100. Repeats every `IDLE_TRIM` while idle, and at once with
+    /// `again` (after a save, which reads the whole index back in).
+    pub fn maybe_trim(&self, again: bool) {
+        if !self.ready.load(Ordering::SeqCst) || self.last_used.lock().unwrap().elapsed() < IDLE_TRIM {
+            return;
+        }
+        let mut trimmed = self.trimmed.lock().unwrap();
+        if again || trimmed.is_none_or(|t| t.elapsed() >= IDLE_TRIM) {
+            if trimmed.is_none() {
+                log("idle: handing memory back to Windows");
+            }
+            trim_working_set();
+            *trimmed = Some(Instant::now());
+        }
+    }
+
     /// Saves the snapshot if anything changed since the last save and `SAVE_EVERY` has passed.
-    pub fn maybe_save(&self) {
+    /// `true` if it saved.
+    pub fn maybe_save(&self) -> bool {
         if self.watcher_failed() {
-            return; // never save an index a panic may have left half-updated
+            return false; // never save an index a panic may have left half-updated
         }
         let Some(applied) = self.watcher.lock().unwrap().as_ref().map(Watcher::applied) else {
-            return;
+            return false;
         };
         let (last, when) = *self.saved_at.lock().unwrap();
-        if applied != last && when.elapsed() >= SAVE_EVERY {
+        let due = applied != last && when.elapsed() >= SAVE_EVERY;
+        if due {
             self.save(applied);
         }
+        due
     }
 
     /// `applied`: `Watcher::applied` as of the index being saved.
@@ -281,6 +326,7 @@ impl Engine {
     /// and sent after it's released, so a slow client never holds up the watcher.
     /// The window's type filter counts in one pass: see [`quicksearch_proto::Request::Counts`].
     pub fn counts(&self, r: &CountsRequest) -> Reply {
+        self.used();
         let err = |code, message: String| Reply::small(vec![Response::Error(ErrorReply { code, message }).encode()]);
         if !self.ready.load(Ordering::SeqCst) {
             return err(ErrorCode::NotReady, "Quick Search is still reading the drives. Try again in a few seconds.".into());
@@ -317,6 +363,7 @@ impl Engine {
     }
 
     pub fn query(&self, r: &QueryRequest) -> Reply {
+        self.used();
         let err = |code, message: String| Reply::small(vec![Response::Error(ErrorReply { code, message }).encode()]);
         if !self.ready.load(Ordering::SeqCst) {
             return err(ErrorCode::NotReady, "Quick Search is still reading the drives. Try again in a few seconds.".into());

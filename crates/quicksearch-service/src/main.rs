@@ -212,7 +212,8 @@ fn start() -> Result<(std::sync::Arc<engine::Engine>, pipe::Server), String> {
                         std::process::exit(1);
                     }
                 }
-                e.maybe_save();
+                let saved = e.maybe_save();
+                e.maybe_trim(saved);
             }
         })
         .map_err(|e| e.to_string())?;

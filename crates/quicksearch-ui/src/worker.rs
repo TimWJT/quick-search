@@ -192,6 +192,14 @@ fn search(conn: &mut Option<Conn>, table: &Frecency, generation: u64, req: &Quer
             Ok(b) => {
                 return Batch { generation, append, ..b };
             }
+            // The service was started a moment ago and is loading its index: wait, then retry.
+            Err(ClientError::Service(e)) if e.code == ErrorCode::NotReady && attempt == 0 => {
+                if let Err(e) = c.wait_ready(std::time::Duration::from_secs(3)) {
+                    *conn = None;
+                    batch.error = Some(message(&e));
+                    return batch;
+                }
+            }
             Err(ClientError::Service(e)) => {
                 batch.error = Some(e.message);
                 return batch;
@@ -263,7 +271,7 @@ fn recent(table: &Frecency, generation: u64) -> Batch {
 fn message(e: &ClientError) -> String {
     match e {
         ClientError::NotRunning => {
-            "The Quick Search service isn't running. Install it with quicksearch-service --install in an admin terminal.".into()
+            "The Quick Search service isn't running and couldn't be started. Reinstall Quick Search to fix it.".into()
         }
         ClientError::WrongVersion => "The Quick Search service is from a different build than this window. Reinstall it from the same build with quicksearch-service --install in an admin terminal."
             .into(),

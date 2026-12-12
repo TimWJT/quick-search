@@ -11,11 +11,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
     OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 
 use crate::log;
@@ -278,7 +278,7 @@ fn install_inner() -> Result<PathBuf, String> {
                 ChangeServiceConfigW(
                     svc.0,
                     SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
+                    SERVICE_DEMAND_START,
                     SERVICE_ERROR_NORMAL,
                     cmd.as_ptr(),
                     std::ptr::null(),
@@ -302,7 +302,7 @@ fn install_inner() -> Result<PathBuf, String> {
                     wide(DISPLAY_NAME).as_ptr(),
                     SERVICE_ALL_ACCESS,
                     SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
+                    SERVICE_DEMAND_START,
                     SERVICE_ERROR_NORMAL,
                     cmd.as_ptr(),
                     std::ptr::null(),
@@ -323,6 +323,8 @@ fn install_inner() -> Result<PathBuf, String> {
             Sc(h)
         }
     };
+
+    allow_users_to_start_and_stop(&svc)?;
 
     let mut desc = wide(DESCRIPTION);
     let d = SERVICE_DESCRIPTIONW { lpDescription: desc.as_mut_ptr() };
@@ -349,6 +351,30 @@ fn install_inner() -> Result<PathBuf, String> {
         return Err(os_err("installed, but can't start the service"));
     }
     Ok(dir)
+}
+
+/// The service starts on demand: the window (or `qs`) starts it and the window stops it when it
+/// quits, so it uses no memory while Quick Search is closed. That needs signed-in users to be
+/// allowed to start and stop it. This is Windows' default service DACL with start (RP) and stop
+/// (WP) added for interactive users (IU); they still can't change or delete it.
+const SERVICE_SDDL: &str =
+    "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+
+fn allow_users_to_start_and_stop(svc: &Sc) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string; `sd` is freed with LocalFree below.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(SERVICE_SDDL).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut())
+    } == 0
+    {
+        return Err(os_err("can't build the service's permissions"));
+    }
+    let ok = unsafe { SetServiceObjectSecurity(svc.0, DACL_SECURITY_INFORMATION, sd) };
+    unsafe { LocalFree(sd) };
+    if ok == 0 { Err(os_err("can't set the service's permissions")) } else { Ok(()) }
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -404,5 +430,25 @@ pub fn uninstall() -> i32 {
             eprintln!("quicksearch-service: uninstall failed: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn service_permissions_parse() {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        let mut sd = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                super::wide(super::SERVICE_SDDL).as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        unsafe { LocalFree(sd) };
     }
 }

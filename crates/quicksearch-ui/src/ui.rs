@@ -380,6 +380,8 @@ pub fn run() {
             }
             return;
         }
+        // The service starts on demand: start it now so it's loaded by the first keystroke.
+        let _ = std::thread::Builder::new().name("start-service".into()).spawn(quicksearch_client::service::start);
         let _ = OleInitialize(None); // drag and drop, the shell's menus
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -4037,6 +4039,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = DeleteObject(bmp.into());
                     }
                 });
+                // Fully closed (Quit, or X with "keep in tray" off): stop the service too, so
+                // nothing stays in memory. It saves its index and starts again next time.
+                quicksearch_client::service::stop();
                 PostQuitMessage(0);
                 return LRESULT(0);
             }

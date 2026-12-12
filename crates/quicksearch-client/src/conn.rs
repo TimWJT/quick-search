@@ -97,7 +97,8 @@ pub struct Conn {
 }
 
 impl Conn {
-    /// Connects, waiting up to 2 s if every pipe instance is busy.
+    /// Connects, waiting up to 2 s if every pipe instance is busy. If the service isn't
+    /// running, starts it and waits up to 10 s for its pipe (see [`crate::service`]).
     pub fn open() -> Result<Conn, ClientError> {
         use std::os::windows::fs::OpenOptionsExt;
         // SECURITY_IDENTIFICATION: whoever owns the pipe may learn who we are, but can't act as us.
@@ -107,18 +108,30 @@ impl Conn {
         const CLIENT_ACCESS: u32 = 0x0012_0003;
         const ERROR_FILE_NOT_FOUND: i32 = 2;
         const ERROR_PIPE_BUSY: i32 = 231;
-        let until = Instant::now() + Duration::from_secs(2);
+        let mut until = Instant::now() + Duration::from_secs(2);
+        // Set once the service was asked to start: until then, a missing pipe means "start it".
+        let mut started: Option<Instant> = None;
         loop {
             match std::fs::OpenOptions::new().access_mode(CLIENT_ACCESS).security_qos_flags(SECURITY_IDENTIFICATION).open(PIPE_NAME) {
                 Ok(f) => {
                     if !owned_by_system_or_admins(&f) {
                         return Err(ClientError::Untrusted);
                     }
-                    return Ok(Conn { f, buf: Vec::new(), desynced: false });
+                    let mut c = Conn { f, buf: Vec::new(), desynced: false };
+                    if started.is_some() {
+                        // Just started: it loads its saved index first (~0.2 s).
+                        c.wait_ready(Duration::from_secs(10))?;
+                    }
+                    return Ok(c);
                 }
-                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
-                    return Err(ClientError::NotRunning);
-                }
+                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => match started {
+                    None if crate::service::start() => {
+                        started = Some(Instant::now());
+                        until = Instant::now() + Duration::from_secs(10);
+                    }
+                    Some(t) if t.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(10)),
+                    _ => return Err(ClientError::NotRunning),
+                },
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(5))
                 }
@@ -148,6 +161,27 @@ impl Conn {
             Response::Error(e) if e.code == ErrorCode::UnsupportedVersion => Err(ClientError::WrongVersion),
             Response::Error(e) => Err(ClientError::Service(e)),
             r => Ok(r),
+        }
+    }
+
+    /// Waits, up to `within`, while the service is still loading its index (queries answer
+    /// [`ErrorCode::NotReady`] until then). Other errors are left for the real query to report.
+    pub fn wait_ready(&mut self, within: Duration) -> Result<(), ClientError> {
+        let probe = quicksearch_proto::QueryRequest {
+            text: "quicksearch-ready-probe".into(),
+            max: 0,
+            options: quicksearch_proto::QueryOptions { count_only: true, ..Default::default() },
+            ..Default::default()
+        };
+        let until = Instant::now() + within;
+        loop {
+            match self.query(&probe, |_| Ok(())) {
+                Err(ClientError::Service(e)) if e.code == ErrorCode::NotReady && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e @ (ClientError::Io(_) | ClientError::Protocol(_))) => return Err(e),
+                _ => return Ok(()),
+            }
         }
     }
 
