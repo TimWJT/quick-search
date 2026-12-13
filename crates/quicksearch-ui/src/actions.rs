@@ -48,7 +48,8 @@ impl OpReport {
             return format!("{verb} {}{tail}", plural(n));
         }
         if !self.known {
-            return format!("{verb} some of {}{tail}: check the folder", plural(n));
+            // Never a count here: it could be anything from none to all of them.
+            return format!("Couldn't confirm what was {}: check the folder", verb.to_lowercase());
         }
         if self.done == 0 {
             return if self.cancelled { "Cancelled: nothing changed".to_owned() } else { format!("Nothing {}", verb.to_lowercase()) };
@@ -59,17 +60,42 @@ impl OpReport {
     }
 }
 
-/// Works out an `OpReport`. `queued`: items Windows accepted. `performed`: the operation ran
-/// without an error. `aborted`: Windows says some were cancelled or skipped. `gone`: for a move
-/// or recycle, how many sources are no longer where they were (the true count of done items).
-pub fn report(requested: usize, queued: usize, performed: bool, aborted: bool, gone: Option<usize>) -> OpReport {
-    match gone {
-        Some(g) => OpReport { requested, done: g.min(requested), cancelled: aborted, known: true },
-        // A copy leaves the sources in place, so it can only be counted when nothing went wrong.
-        None if performed && !aborted => OpReport { requested, done: queued, cancelled: false, known: true },
-        None if queued == 0 => OpReport { requested, done: 0, cancelled: aborted, known: true },
-        None => OpReport { requested, done: 0, cancelled: aborted, known: false },
+/// For a copy or duplicate, which leaves its sources in place: `queued` items Windows accepted,
+/// `performed` the operation ran without an error, `aborted` Windows says some were cancelled or
+/// skipped. It can only be counted when nothing went wrong.
+pub fn copy_report(requested: usize, queued: usize, performed: bool, aborted: bool) -> OpReport {
+    if queued == 0 {
+        OpReport { requested, done: 0, cancelled: aborted, known: true }
+    } else if performed && !aborted {
+        OpReport { requested, done: queued, cancelled: false, known: true }
+    } else {
+        OpReport { requested, done: 0, cancelled: aborted, known: false }
     }
+}
+
+/// One source of a move or recycle. `before` / `after`: whether it was there before the
+/// operation and after it (`None`: couldn't tell, e.g. access denied).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub queued: bool,
+    pub before: Option<bool>,
+    pub after: Option<bool>,
+}
+
+/// For a move or recycle: an item is done only if Windows accepted it, it was there before and
+/// is gone after. An item that was missing all along or never accepted is not done. One that
+/// can't be checked makes the whole count unknown.
+pub fn removal_report(items: &[Removal], aborted: bool) -> OpReport {
+    let requested = items.len();
+    let mut done = 0;
+    for r in items.iter().filter(|r| r.queued) {
+        match (r.before, r.after) {
+            (Some(true), Some(false)) => done += 1,
+            (Some(false), _) | (Some(true), Some(true)) => {}
+            _ => return OpReport { requested, done: 0, cancelled: aborted, known: false },
+        }
+    }
+    OpReport { requested, done, cancelled: aborted, known: true }
 }
 
 /// The path pieces a "Never show results from" folder hides: `node_modules` hides anything
@@ -78,6 +104,8 @@ pub fn exclude_needles(excludes: &[String]) -> Vec<String> {
     excludes
         .iter()
         .filter_map(|f| {
+            // `C:/Temp` is `C:\Temp`, as in a search.
+            let f = f.replace('/', "\\");
             let f = f.trim().trim_matches('\\').replace('"', "");
             if f.is_empty() {
                 return None;
@@ -150,12 +178,31 @@ mod tests {
         assert_eq!(take_pending(&mut None, 7, true, 3), None);
     }
 
+    const GONE: Removal = Removal { queued: true, before: Some(true), after: Some(false) };
+    const MISSING: Removal = Removal { queued: false, before: Some(false), after: Some(false) };
+
     #[test]
     fn a_move_with_a_missing_item_reports_the_true_count() {
         // Two cut files, one already gone before the paste: Windows accepts one and moves it.
-        let r = report(2, 1, true, false, Some(1));
+        // The missing one is absent afterwards too, but it was never moved.
+        let r = removal_report(&[MISSING, GONE], false);
         assert!(!r.all_done());
         assert_eq!(r.message("Moved", " into Docs"), "Moved 1 of 2 items into Docs (1 skipped)");
+        // Even if Windows had accepted it.
+        let r = removal_report(&[Removal { queued: true, ..MISSING }, GONE], false);
+        assert_eq!(r.done, 1);
+    }
+
+    #[test]
+    fn an_item_that_cant_be_checked_makes_the_count_unknown() {
+        let denied = Removal { queued: true, before: Some(true), after: None };
+        let r = removal_report(&[GONE, denied], false);
+        assert!(!r.known && !r.all_done());
+        assert_eq!(r.message("Moved", " into Docs"), "Couldn't confirm what was moved: check the folder");
+        let r = removal_report(&[Removal { queued: true, before: None, after: Some(false) }], false);
+        assert!(!r.known);
+        // Not accepted by Windows: left out of the count, so it doesn't matter that it can't be read.
+        assert!(removal_report(&[GONE, Removal { queued: false, before: None, after: None }], false).known);
     }
 
     #[test]
@@ -166,6 +213,9 @@ mod tests {
         assert!(is_excluded("c:\\temp\\a.txt", &n));
         assert!(!is_excluded("D:\\code\\node_modules_backup.txt", &n));
         assert!(!is_excluded("D:\\Temp\\a.txt", &n));
+        let n = exclude_needles(&["C:/Temp".into(), "a/b/".into()]);
+        assert!(is_excluded("C:\\Temp\\test.txt", &n));
+        assert!(is_excluded("D:\\x\\a\\b\\c.txt", &n));
     }
 
     #[test]
@@ -186,27 +236,28 @@ mod tests {
 
     #[test]
     fn a_full_move_is_done() {
-        let r = report(3, 3, true, false, Some(3));
+        let r = removal_report(&[GONE, GONE, GONE], false);
         assert!(r.all_done());
         assert_eq!(r.message("Moved", " into Docs"), "Moved 3 items into Docs");
     }
 
     #[test]
     fn cancelling_after_the_first_item_says_so() {
-        let r = report(3, 3, false, true, Some(1));
+        let stayed = Removal { queued: true, before: Some(true), after: Some(true) };
+        let r = removal_report(&[GONE, stayed, stayed], true);
         assert_eq!(r.message("Moved", " to the Recycle Bin"), "Moved 1 of 3 items to the Recycle Bin (2 cancelled)");
-        let r = report(3, 3, false, true, Some(0));
+        let r = removal_report(&[stayed, stayed, stayed], true);
         assert_eq!(r.message("Moved", ""), "Cancelled: nothing changed");
     }
 
     #[test]
     fn a_copy_is_counted_only_when_nothing_went_wrong() {
-        assert!(report(2, 2, true, false, None).all_done());
-        let r = report(2, 1, true, false, None);
+        assert!(copy_report(2, 2, true, false).all_done());
+        let r = copy_report(2, 1, true, false);
         assert_eq!(r.message("Pasted", " into Docs"), "Pasted 1 of 2 items into Docs (1 skipped)");
-        let r = report(2, 2, false, true, None);
+        let r = copy_report(2, 2, false, true);
         assert!(!r.known);
-        assert_eq!(r.message("Pasted", " into Docs"), "Pasted some of 2 items into Docs: check the folder");
-        assert_eq!(report(2, 0, false, false, None).message("Duplicated", ""), "Nothing duplicated");
+        assert_eq!(r.message("Pasted", " into Docs"), "Couldn't confirm what was pasted: check the folder");
+        assert_eq!(copy_report(2, 0, false, false).message("Duplicated", ""), "Nothing duplicated");
     }
 }

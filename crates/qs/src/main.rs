@@ -283,10 +283,10 @@ fn query(index: &Index, cli: &args::Cli) -> ExitCode {
     };
     let out = io::stdout();
     let mut w = BufWriter::with_capacity(1 << 16, out.lock());
-    // A closed pipe (e.g. `qs x | select -first 5`) isn't an error.
-    let _ = (|| -> io::Result<()> {
+    let written = (|| -> io::Result<()> {
         if r.options.count_only {
-            return writeln!(w, "{}", res.total);
+            writeln!(w, "{}", res.total)?;
+            return w.flush();
         }
         for &e in &res.entries {
             let row = index.row(e, r.fields);
@@ -294,7 +294,11 @@ fn query(index: &Index, cli: &args::Cli) -> ExitCode {
         }
         w.flush()
     })();
-    ExitCode::SUCCESS
+    // A closed pipe (e.g. `qs x | select -first 5`) isn't an error; anything else is.
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => write_failed(e),
+    }
 }
 
 fn write_json(w: &mut impl Write, row: &Row) -> io::Result<()> {
@@ -404,5 +408,13 @@ mod tests {
         let mut out = Vec::new();
         super::write_json_str(&mut out, &path).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\\ud800\\\"\\\\\u{1F680}");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn only_a_closed_reader_is_not_a_write_error() {
+        use std::io;
+        use std::process::ExitCode;
+        assert_eq!(super::write_failed(io::Error::from(io::ErrorKind::BrokenPipe)), ExitCode::SUCCESS);
+        assert_eq!(super::write_failed(io::Error::other("disk full")), ExitCode::from(5));
     }
 }

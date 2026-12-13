@@ -322,6 +322,8 @@ struct App {
     open_pending: Option<PendingOpen>,
     /// F5 was pressed: read the previewed file again even if it's the same row and path.
     preview_refresh: bool,
+    /// Why the settings file couldn't be written (shown in Settings until a save works).
+    settings_error: Option<String>,
 }
 
 thread_local! {
@@ -643,6 +645,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             search_due: false,
             open_pending: None,
             preview_refresh: false,
+            settings_error: None,
             col_drag: None,
         };
         APP.with(|c| *c.borrow_mut() = Some(app));
@@ -1397,14 +1400,23 @@ fn hide(hwnd: HWND) {
 /// Writes the settings file. If that fails, the settings stay as they are in the window (and
 /// are written again with the next change) and the status line says so.
 fn save_settings(a: &mut App) {
+    let was = a.settings_error.take();
     match a.settings.save() {
         Ok(t) => a.settings_mtime = Some(t),
         Err(e) => {
+            // In the status line, and as a row with "Try again" at the top of Settings (which
+            // covers the status line while it's open).
             a.toast = Some(format!("Couldn't save your settings ({e}). They'll be saved with your next change."));
+            a.settings_error = Some(e);
             unsafe {
                 let _ = InvalidateRect(Some(a.hwnd), Some(&a.chrome.toast), false);
                 SetTimer(Some(a.hwnd), TIMER_TOAST, 3 * TOAST_MS, None);
             }
+        }
+    }
+    if was != a.settings_error && a.sheet.open {
+        unsafe {
+            let _ = InvalidateRect(Some(a.sheet.hwnd), None, false);
         }
     }
 }
@@ -1922,6 +1934,8 @@ fn filter_menu(hwnd: HWND) {
 /// ⚙ / Ctrl+, / the tray's Settings: open (or close) the Settings screen.
 fn open_settings(hwnd: HWND) {
     sync_settings_from_disk(hwnd);
+    // Enter pressed just before: the results it would open are behind Settings now.
+    with(|a| a.open_pending = None);
     let open = with(|a| a.sheet.open).unwrap_or(false);
     sheet::set_open(hwnd, !open);
 }
@@ -3062,8 +3076,10 @@ fn request_preview() {
         let path = r.path.clone();
         // Same row, same file, unchanged since it was read (an edit in place changes its date
         // or size), and no F5: keep what's shown.
+        // The index keeps dates to the second; the preview reads them to 100 ns.
+        let secs = |ft: u64| ft / 10_000_000;
         let same = a.shown_preview.as_ref().is_some_and(|p| {
-            p.path == path && r.modified.is_none_or(|m| m == p.modified) && (r.is_dir || r.size.is_none() || r.size == p.size)
+            p.path == path && r.modified.is_none_or(|m| secs(m) == secs(p.modified)) && (r.is_dir || r.size.is_none() || r.size == p.size)
         });
         let refresh = std::mem::take(&mut a.preview_refresh);
         if a.preview_row == Some(row) && same && !refresh {

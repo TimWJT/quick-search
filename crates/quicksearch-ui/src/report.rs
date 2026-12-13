@@ -2,16 +2,17 @@
 //!
 //! The window has no console, so a panic would vanish. [`install_crash_log`] appends each one
 //! (message, place, backtrace) to `%LOCALAPPDATA%\QuickSearch\crash.log`. [`problem_report`]
-//! gathers what someone helping needs: versions, Windows, the drives the service indexed (with
-//! any error it gave for them) and the end of the crash log. It holds no file names.
+//! gathers what someone helping needs: versions, Windows, the state of each drive the service
+//! indexed and when and where recent crashes happened. It's built from known fields only, so
+//! it holds no file names (crash messages and backtraces stay in the log).
 
 use std::io::Write;
 use std::path::PathBuf;
 
 /// Kept under this size: the oldest half is dropped.
 const CRASH_LOG_MAX: u64 = 256 << 10;
-/// Lines of the crash log put in a report.
-const REPORT_LINES: usize = 60;
+/// Crashes listed in a report (newest last).
+const REPORT_CRASHES: usize = 5;
 
 fn crash_log_path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("QuickSearch").join("crash.log"))
@@ -55,11 +56,9 @@ fn append(path: &PathBuf, text: &str) -> std::io::Result<()> {
     std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(text.as_bytes())
 }
 
-/// The last `n` lines of the crash log, or `None` if there isn't one.
-fn crash_tail(n: usize) -> Option<String> {
-    let text = std::fs::read_to_string(crash_log_path()?).ok()?;
-    let lines: Vec<&str> = text.lines().collect();
-    Some(lines[lines.len().saturating_sub(n)..].join("\n"))
+/// The whole crash log (kept under `CRASH_LOG_MAX`), or `None` if there isn't one.
+fn crash_log() -> Option<String> {
+    std::fs::read_to_string(crash_log_path()?).ok()
 }
 
 /// `Windows 11 Home 24H2 (build 26100.1234)`, from the registry.
@@ -118,63 +117,92 @@ fn reg_dword(key: &str, name: &str) -> Option<u32> {
 
 /// The text the "Copy problem report" button puts on the clipboard.
 pub fn problem_report() -> String {
-    let status = quicksearch_client::Conn::open().and_then(|mut c| c.status()).map_err(|e| e.to_string());
-    build_report(&windows_version(), status, crash_tail(REPORT_LINES))
+    let status = quicksearch_client::Conn::open().and_then(|mut c| c.status()).map_err(|e| error_kind(&e));
+    build_report(&windows_version(), status, crash_log())
 }
 
-/// The report from its parts. File and folder paths are taken out (a panic message can name a
-/// file), keeping only the name of a Quick Search source file, so the report holds no file names.
-fn build_report(windows: &str, status: Result<quicksearch_proto::StatusReply, String>, crash: Option<String>) -> String {
+/// What went wrong talking to the service, as a kind only: an error's own text can name files.
+fn error_kind(e: &quicksearch_client::ClientError) -> String {
+    use quicksearch_client::ClientError as E;
+    match e {
+        E::NotRunning => "not running".into(),
+        E::Io(e) => format!("I/O error ({:?})", e.kind()),
+        E::Protocol(_) => "protocol error".into(),
+        E::WrongVersion => "a different version".into(),
+        E::Service(r) => format!("error {:?}", r.code),
+        E::Untrusted => "the pipe isn't the service's".into(),
+    }
+}
+
+/// The report, built only from known fields: versions, Windows, each drive's state and size,
+/// and when and where in Quick Search's own code each recent crash happened. Crash messages,
+/// backtraces and the service's error texts stay on this PC (they can name files).
+fn build_report(windows: &str, status: Result<quicksearch_proto::StatusReply, String>, crash_log: Option<String>) -> String {
     let mut out = format!(
         "Quick Search problem report\nWindow: {}\nWindows: {}\nTime: {}\n",
         env!("CARGO_PKG_VERSION"),
-        windows,
+        safe(windows, |c| c.is_ascii_alphanumeric() || " ().-".contains(c)),
         crate::fmt_utc_now()
     );
     match status {
         Ok(s) => {
-            out += &format!("Service: {}, {} entries, {} MB\n", s.service_version, s.total_entries, s.memory_bytes >> 20);
+            out += &format!(
+                "Service: {}, {} entries, {} MB\n",
+                safe(&s.service_version, |c| c.is_ascii_alphanumeric() || c == '.'),
+                s.total_entries,
+                s.memory_bytes >> 20
+            );
             for v in &s.volumes {
-                let detail = if v.detail.is_empty() { String::new() } else { format!(" ({})", v.detail) };
-                out += &format!("  {} {} {:?}: {} entries{detail}\n", v.root, v.filesystem, v.state, v.entries);
+                out += &format!(
+                    "  {} {} {:?}: {} entries\n",
+                    safe(&v.root, |c| c.is_ascii_alphabetic() || ":\\".contains(c)),
+                    safe(&v.filesystem, |c| c.is_ascii_alphanumeric()),
+                    v.state,
+                    v.entries
+                );
             }
         }
-        Err(e) => out += &format!("Service: not answering: {}\n", scrub(&e)),
+        Err(kind) => out += &format!("Service: not answering: {kind}\n"),
     }
-    match crash {
-        Some(t) if !t.trim().is_empty() => out += &format!("\nLast crashes (end of crash.log):\n{}\n", scrub(&t)),
-        _ => out += "\nNo crashes logged.\n",
+    let crashes = crash_log.as_deref().map(crash_lines).unwrap_or_default();
+    if crashes.is_empty() {
+        out += "\nNo crashes logged.\n";
+    } else {
+        out += "\nLast crashes (messages and backtraces stay in crash.log on this PC):\n";
+        for c in &crashes[crashes.len().saturating_sub(REPORT_CRASHES)..] {
+            out += &format!("  {c}\n");
+        }
     }
     out
 }
 
-/// Replaces every Windows path in `text` with `<path>`, except a Rust source file, which keeps
-/// just its name and line (`…\\ui.rs:120`): enough to find a crash, nothing about your files.
-fn scrub(text: &str) -> String {
-    let user = std::env::var("USERNAME").ok().filter(|u| u.len() >= 2);
-    text.lines()
-        .map(|line| {
-            let line: Vec<String> = line.split(' ').map(scrub_word).collect();
-            let line = line.join(" ");
-            match &user {
-                Some(u) => line.replace(u.as_str(), "<user>"),
-                None => line,
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// `text` if every character passes `ok`, otherwise `?`.
+fn safe(text: &str, ok: impl Fn(char) -> bool) -> String {
+    if !text.is_empty() && text.chars().all(ok) { text.to_owned() } else { "?".into() }
 }
 
-fn scrub_word(w: &str) -> String {
-    let is_path = w.contains('\\') || w.as_bytes().windows(3).any(|b| b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/');
-    if !is_path {
-        return w.to_owned();
-    }
-    let lead: String = w.chars().take_while(|c| matches!(c, '"' | '\'' | '(' | '[' | '<' | '`')).collect();
-    let body = &w[lead.len()..];
-    let last = body.rsplit(['\\', '/']).next().unwrap_or("");
-    let name = last.split(':').next().unwrap_or("");
-    if name.ends_with(".rs") && name.len() > 3 { format!("{lead}…\\{last}") } else { format!("{lead}<path>") }
+/// One line per crash, from the log's header lines (`---- <time> Quick Search <version> crashed
+/// on thread '<name>' at <place>`), keeping the place only when it's in Quick Search's own source.
+fn crash_lines(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("---- ")?;
+            let (time, rest) = rest.split_once(" Quick Search ")?;
+            let (version, rest) = rest.split_once(" crashed on thread '")?;
+            let (thread, place) = rest.split_once("' at ")?;
+            let time = safe(time, |c| c.is_ascii_digit() || " -:TZUC".contains(c));
+            let version = safe(version, |c| c.is_ascii_digit() || c == '.');
+            let thread = safe(thread, |c| c.is_ascii_alphanumeric() || "-_".contains(c));
+            let ours = place.replace('/', "\\");
+            let place =
+                if ours.starts_with("crates\\quicksearch") && ours.chars().all(|c| c.is_ascii_alphanumeric() || "\\_-.:".contains(c)) {
+                    ours
+                } else {
+                    "outside Quick Search's code".into()
+                };
+            Some(format!("{time}  v{version}  thread {thread}  at {place}"))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -192,16 +220,33 @@ mod tests {
     }
 
     #[test]
-    fn report_holds_no_file_paths() {
-        let crash = "---- 2026-12-13 Quick Search 2.3.0 crashed on thread 'main' at crates\\quicksearch-ui\\src\\ui.rs:120\n\
-                     couldn't open D:\\Secret\\plan.docx: denied (\"\\\\server\\share\\x.txt\") and C:/Users/x/notes.md\n\
-                     at C:\\Users\\x\\.cargo\\registry\\src\\lib.rs:5:9";
-        let r = build_report("Windows", Err(r"pipe \\.\pipe\QuickSearch: denied".into()), Some(crash.into()));
-        for leak in ["Secret", "plan.docx", "server", "x.txt", "notes.md", "Users", "registry"] {
+    fn report_holds_no_file_names() {
+        let crash = "---- 2026-12-13 23:54:00 UTC Quick Search 2.3.0 crashed on thread 'main' at crates\\quicksearch-ui\\src\\ui.rs:120:5\n\
+                     Cannot open \"D:\\Work\\Project Aurora budget.xlsx\" or notes.docx or D:\\Work\\private_module.rs\n\
+                     stack backtrace:\n   0: C:\\Users\\x\\.cargo\\registry\\src\\lib.rs:5:9\n\
+                     ---- 2026-12-14 00:01:00 UTC Quick Search 2.3.1 crashed on thread 'search' at C:\\Users\\x\\.cargo\\registry\\src\\secret_lib.rs:5:9\n\
+                     ---- 2026-12-14 00:02:00 UTC Quick Search 2.3.1 crashed on thread 'D:\\Work\\plan.docx' at crates\\quicksearch-ui\\src\\worker.rs:9";
+        let volumes = vec![quicksearch_proto::VolumeStatus {
+            root: "C:".into(),
+            filesystem: "NTFS".into(),
+            state: quicksearch_proto::VolumeState::Failed,
+            entries: 5,
+            detail: "can't read D:\\Work\\Project Aurora budget.xlsx".into(),
+        }];
+        let status = quicksearch_proto::StatusReply { service_version: "2.3.1".into(), volumes, total_entries: 5, memory_bytes: 0 };
+        let r = build_report("Windows", Ok(status), Some(crash.into()));
+        for leak in
+            ["Work", "Aurora", "budget", "xlsx", "notes", "docx", "private_module", "Users", "registry", "secret_lib", "stack backtrace:"]
+        {
             assert!(!r.contains(leak), "{leak} leaked:\n{r}");
         }
-        assert!(r.contains("…\\ui.rs:120") && r.contains("…\\lib.rs:5:9"), "{r}");
-        assert!(r.contains("<path>"));
+        assert!(r.contains("at crates\\quicksearch-ui\\src\\ui.rs:120:5"), "{r}");
+        assert!(r.contains("thread search  at outside Quick Search's code"), "{r}");
+        assert!(r.contains("thread ?  at crates\\quicksearch-ui\\src\\worker.rs:9"), "{r}");
+        assert!(r.contains("C: NTFS Failed: 5 entries"), "{r}");
+
+        let r = build_report("Windows", Err(error_kind(&quicksearch_client::ClientError::Protocol("D:\\Work\\a.txt".into()))), None);
+        assert!(r.contains("not answering: protocol error") && !r.contains("Work"), "{r}");
     }
 
     #[test]

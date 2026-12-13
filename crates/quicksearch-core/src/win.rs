@@ -963,10 +963,11 @@ impl Watcher {
         self.shared.rereads.load(Ordering::Relaxed)
     }
 
-    /// Stops every thread, waits for them, and returns the final `applied` count.
+    /// Stops every thread, waits for them, and returns how far they changed the index: journal
+    /// changes applied plus drives read again, both counted after the last thread has finished.
     pub fn stop(mut self) -> u64 {
         self.stop_inner();
-        self.applied()
+        self.applied() + self.rereads()
     }
 
     fn stop_inner(&mut self) {

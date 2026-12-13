@@ -80,6 +80,8 @@ pub(super) enum Act {
     ExAddBack(String),
     CheckNow,
     CopyReport,
+    /// Write the settings file again after it failed.
+    SaveRetry,
     /// Press or drag on the volume slider.
     Volume,
     /// Open the key editor for a shortcut (`settings::ACTIONS` index, or [`GLOBAL`]).
@@ -1054,6 +1056,15 @@ fn build(a: &App, sh: &Sheet, w: i32, h: i32) -> (Vec<Item>, Edits, RECT, i32) {
         card_mark: (0, 0),
     };
     b.edits.find = Some(find_edit);
+    if let Some(e) = &a.settings_error {
+        b.card_begin();
+        b.row(
+            "Couldn't save your settings",
+            Some(&format!("{e}. Your changes work until Quick Search closes.")),
+            Ctl::Button(Act::SaveRetry, "Try again".into(), true),
+        );
+        b.card_end();
+    }
     if b.searching() {
         // Matching settings from every page, under each page's name.
         for (page, label) in PAGES {
@@ -2117,6 +2128,10 @@ fn act_now(main: HWND, act: Act, pt: POINT) {
             } else {
                 start_update_check(main, true);
             }
+            redraw();
+        }
+        Act::SaveRetry => {
+            with(super::save_settings);
             redraw();
         }
         Act::CopyReport => {

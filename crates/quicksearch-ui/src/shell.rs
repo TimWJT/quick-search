@@ -425,95 +425,145 @@ fn shell_item(path: &[u16]) -> Option<windows::Win32::UI::Shell::IShellItem> {
     unsafe { SHCreateItemFromParsingName(PCWSTR(z.as_ptr()), None).ok() }
 }
 
-fn exists(path: &[u16]) -> bool {
+/// Whether `path` is there: `None` when that can't be told (access denied and the like).
+fn exists(path: &[u16]) -> Option<bool> {
     let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
     let os = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&path[..end]);
-    std::fs::symlink_metadata(os).is_ok()
+    match std::fs::symlink_metadata(os) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
-/// Runs one IFileOperation with Windows' own progress, conflict and error dialogs, adding it
-/// to Explorer's undo (Ctrl+Z in Explorer puts it back). `queue` adds the items and returns how
-/// many Windows accepted. `sources`: for a move or recycle, the items that should be gone after,
-/// so the report counts what really happened instead of what was asked.
-fn file_op(
-    hwnd: HWND,
-    flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
-    requested: usize,
-    sources: Option<&[Vec<u16>]>,
-    queue: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> usize,
-) -> OpReport {
+/// How a move or recycle went for each of `paths`, from what Windows accepted (`queued`) and
+/// whether each was there before; checks whether each is there now.
+fn check_removals(paths: &[Vec<u16>], queued: &[bool], before: &[Option<bool>]) -> Vec<crate::actions::Removal> {
+    paths
+        .iter()
+        .zip(queued.iter().zip(before))
+        .map(|(p, (&queued, &before))| crate::actions::Removal { queued, before, after: if queued { exists(p) } else { before } })
+        .collect()
+}
+
+fn new_file_op(hwnd: HWND, flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS) -> Option<windows::Win32::UI::Shell::IFileOperation> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOFX_ADDUNDORECORD, FileOperation, IFileOperation};
-    let nothing = crate::actions::report(requested, 0, false, false, None);
     unsafe {
-        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else {
-            return nothing;
-        };
+        let op = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL).ok()?;
         let _ = op.SetOwnerWindow(hwnd);
-        if op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD).is_err() {
-            return nothing;
-        }
-        let queued = queue(&op);
-        if queued == 0 {
-            return nothing;
-        }
-        let performed = op.PerformOperations().is_ok();
-        let aborted = op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool());
-        let gone = sources.map(|s| s.iter().filter(|p| !exists(p)).count());
-        crate::actions::report(requested, queued, performed, aborted, gone)
+        op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD).ok()?;
+        Some(op)
     }
+}
+
+/// Runs the queued operation (Windows' own progress, conflict and error dialogs, added to
+/// Explorer's undo): whether it ran without an error, and whether any item was cancelled or skipped.
+fn perform(op: &windows::Win32::UI::Shell::IFileOperation) -> (bool, bool) {
+    unsafe {
+        let performed = op.PerformOperations().is_ok();
+        (performed, op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()))
+    }
+}
+
+/// A copy (`move_items` false) or a move of `sources` into `folder`, counted by what's gone
+/// afterwards for a move. `add` queues one item and says whether Windows accepted it.
+fn removal_op(
+    hwnd: HWND,
+    flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
+    sources: &[Vec<u16>],
+    add: impl Fn(&windows::Win32::UI::Shell::IFileOperation, &[u16]) -> bool,
+) -> OpReport {
+    let none =
+        || crate::actions::removal_report(&check_removals(sources, &vec![false; sources.len()], &vec![Some(false); sources.len()]), false);
+    let Some(op) = new_file_op(hwnd, flags) else { return none() };
+    let before: Vec<Option<bool>> = sources.iter().map(|p| exists(p)).collect();
+    let queued: Vec<bool> = sources.iter().zip(&before).map(|(p, b)| *b != Some(false) && add(&op, p)).collect();
+    if !queued.contains(&true) {
+        return none();
+    }
+    let (_, aborted) = perform(&op);
+    crate::actions::removal_report(&check_removals(sources, &queued, &before), aborted)
 }
 
 /// Copies (or, for files that were cut, moves) `sources` into folder `dest`. A name that's
 /// taken gets " - Copy" like in Explorer, so nothing is ever replaced.
 pub fn paste_into(hwnd: HWND, sources: &[Vec<u16>], dest: &[u16], cut: bool) -> OpReport {
     use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
-    let Some(folder) = shell_item(dest) else { return crate::actions::report(sources.len(), 0, false, false, None) };
-    file_op(hwnd, FOF_RENAMEONCOLLISION, sources.len(), cut.then_some(sources), |op| {
-        let mut queued = 0;
-        for s in sources {
-            if let Some(item) = shell_item(s) {
-                let r = unsafe {
-                    if cut { op.MoveItem(&item, &folder, PCWSTR::null(), None) } else { op.CopyItem(&item, &folder, PCWSTR::null(), None) }
-                };
-                queued += r.is_ok() as usize;
-            }
-        }
-        queued
-    })
+    let Some(folder) = shell_item(dest) else { return crate::actions::copy_report(sources.len(), 0, false, false) };
+    if cut {
+        return removal_op(hwnd, FOF_RENAMEONCOLLISION, sources, |op, s| {
+            shell_item(s).is_some_and(|item| unsafe { op.MoveItem(&item, &folder, PCWSTR::null(), None) }.is_ok())
+        });
+    }
+    let Some(op) = new_file_op(hwnd, FOF_RENAMEONCOLLISION) else { return crate::actions::copy_report(sources.len(), 0, false, false) };
+    let queued = sources
+        .iter()
+        .filter(|s| shell_item(s).is_some_and(|item| unsafe { op.CopyItem(&item, &folder, PCWSTR::null(), None) }.is_ok()))
+        .count();
+    if queued == 0 {
+        return crate::actions::copy_report(sources.len(), 0, false, false);
+    }
+    let (performed, aborted) = perform(&op);
+    crate::actions::copy_report(sources.len(), queued, performed, aborted)
 }
 
 /// Makes a copy of each item next to it ("Report - Copy.pdf").
 pub fn duplicate(hwnd: HWND, paths: &[&[u8]]) -> OpReport {
     use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
-    file_op(hwnd, FOF_RENAMEONCOLLISION, paths.len(), None, |op| {
-        let mut queued = 0;
-        for p in paths {
-            let w = wide_wtf8(p);
-            let path = std::path::PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
-                &w[..w.len().saturating_sub(1)],
-            ));
-            let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { continue };
-            let pw: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(parent.as_os_str()).collect();
-            if let (Some(item), Some(folder)) = (shell_item(&w), shell_item(&pw)) {
-                queued += unsafe { op.CopyItem(&item, &folder, PCWSTR::null(), None) }.is_ok() as usize;
-            }
+    let Some(op) = new_file_op(hwnd, FOF_RENAMEONCOLLISION) else { return crate::actions::copy_report(paths.len(), 0, false, false) };
+    let mut queued = 0;
+    for p in paths {
+        let w = wide_wtf8(p);
+        let path = std::path::PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+            &w[..w.len().saturating_sub(1)],
+        ));
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { continue };
+        let pw: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(parent.as_os_str()).collect();
+        if let (Some(item), Some(folder)) = (shell_item(&w), shell_item(&pw)) {
+            queued += unsafe { op.CopyItem(&item, &folder, PCWSTR::null(), None) }.is_ok() as usize;
         }
-        queued
-    })
+    }
+    if queued == 0 {
+        return crate::actions::copy_report(paths.len(), 0, false, false);
+    }
+    let (performed, aborted) = perform(&op);
+    crate::actions::copy_report(paths.len(), queued, performed, aborted)
 }
 
 /// Moves the items to the Recycle Bin (Windows asks first only if you set it to).
 pub fn recycle(hwnd: HWND, paths: &[&[u8]]) -> OpReport {
     use windows::Win32::UI::Shell::FOFX_RECYCLEONDELETE;
     let wide: Vec<Vec<u16>> = paths.iter().map(|p| wide_wtf8(p)).collect();
-    file_op(hwnd, FOFX_RECYCLEONDELETE, paths.len(), Some(&wide), |op| {
-        let mut queued = 0;
-        for w in &wide {
-            if let Some(item) = shell_item(w) {
-                queued += unsafe { op.DeleteItem(&item, None) }.is_ok() as usize;
-            }
-        }
-        queued
-    })
+    removal_op(hwnd, FOFX_RECYCLEONDELETE, &wide, |op, w| shell_item(w).is_some_and(|item| unsafe { op.DeleteItem(&item, None) }.is_ok()))
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+    use crate::actions::removal_report;
+
+    fn w(p: &std::path::Path) -> Vec<u16> {
+        std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain([0]).collect()
+    }
+
+    /// The path from real files to the report: one source missing before the move, one moved.
+    #[test]
+    fn a_source_missing_before_is_not_counted_as_moved() {
+        let dir = std::env::temp_dir().join(format!("qs-removal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (missing, present) = (dir.join("missing.txt"), dir.join("present.txt"));
+        std::fs::write(&present, "x").unwrap();
+        let paths = vec![w(&missing), w(&present)];
+        let before: Vec<Option<bool>> = paths.iter().map(|p| exists(p)).collect();
+        assert_eq!(before, vec![Some(false), Some(true)]);
+        // The missing one can't be queued; the other is "moved" (removed here, as a move would).
+        let queued = vec![false, true];
+        std::fs::remove_file(&present).unwrap();
+        let r = removal_report(&check_removals(&paths, &queued, &before), false);
+        assert_eq!((r.done, r.known, r.all_done()), (1, true, false));
+        assert_eq!(r.message("Moved", " into Docs"), "Moved 1 of 2 items into Docs (1 skipped)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

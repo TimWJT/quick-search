@@ -304,9 +304,8 @@ impl Engine {
         if w.failed() {
             return; // a panic may have left the index half-updated: keep the last good snapshot
         }
-        // Final count, after every watcher thread has applied its last batch.
-        let rereads = w.rereads();
-        let rev = w.stop() + rereads;
+        // Final count (a `revision`), after every watcher thread has finished its last batch or reread.
+        let rev = w.stop();
         if save_due(rev, self.saved_at.lock().unwrap().0, self.dirty.load(Ordering::SeqCst)) {
             self.save(rev);
         }
