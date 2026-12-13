@@ -166,7 +166,6 @@ fn service(cli: &args::Cli) -> ExitCode {
 
 /// Output couldn't be written (a full disk, say): exit with an error so a script doesn't take
 /// a cut-off export as complete. A reader that closed early (broken pipe) isn't an error.
-#[cfg(windows)]
 fn write_failed(e: io::Error) -> ExitCode {
     if e.kind() == io::ErrorKind::BrokenPipe {
         return ExitCode::SUCCESS;
@@ -409,7 +408,6 @@ mod tests {
         super::write_json_str(&mut out, &path).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\\ud800\\\"\\\\\u{1F680}");
     }
-    #[cfg(windows)]
     #[test]
     fn only_a_closed_reader_is_not_a_write_error() {
         use std::io;
