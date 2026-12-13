@@ -396,27 +396,26 @@ pub fn clipboard_files(hwnd: HWND) -> (Vec<Vec<u16>>, bool) {
     (out, cut)
 }
 
-/// Empties the clipboard if it still holds exactly `files` (after they were cut and pasted).
-pub fn clear_clipboard_files(hwnd: HWND, files: &[Vec<u16>]) {
-    if clipboard_files(hwnd).0 != files {
-        return;
-    }
+/// The clipboard's change counter: read it before taking files off the clipboard.
+pub fn clipboard_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// Empties the clipboard after cut files were moved, but only if nothing new was put on it
+/// since `seq` (a newer copy, even of the same files, is left alone).
+pub fn clear_clipboard_if_unchanged(hwnd: HWND, seq: u32) {
     unsafe {
         if OpenClipboard(Some(hwnd)).is_ok() {
-            let _ = EmptyClipboard();
+            if clipboard_seq() == seq {
+                let _ = EmptyClipboard();
+            }
             let _ = CloseClipboard();
         }
     }
 }
 
 /// What a file operation did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum FileOp {
-    Done,
-    /// The user cancelled Windows' dialog (or Windows skipped some items).
-    Cancelled,
-    Failed,
-}
+pub use crate::actions::OpReport;
 
 fn shell_item(path: &[u16]) -> Option<windows::Win32::UI::Shell::IShellItem> {
     let mut z = path.to_vec();
@@ -426,54 +425,69 @@ fn shell_item(path: &[u16]) -> Option<windows::Win32::UI::Shell::IShellItem> {
     unsafe { SHCreateItemFromParsingName(PCWSTR(z.as_ptr()), None).ok() }
 }
 
+fn exists(path: &[u16]) -> bool {
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    let os = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&path[..end]);
+    std::fs::symlink_metadata(os).is_ok()
+}
+
 /// Runs one IFileOperation with Windows' own progress, conflict and error dialogs, adding it
-/// to Explorer's undo (Ctrl+Z in Explorer puts it back).
+/// to Explorer's undo (Ctrl+Z in Explorer puts it back). `queue` adds the items and returns how
+/// many Windows accepted. `sources`: for a move or recycle, the items that should be gone after,
+/// so the report counts what really happened instead of what was asked.
 fn file_op(
     hwnd: HWND,
     flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
-    queue: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> bool,
-) -> FileOp {
+    requested: usize,
+    sources: Option<&[Vec<u16>]>,
+    queue: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> usize,
+) -> OpReport {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOFX_ADDUNDORECORD, FileOperation, IFileOperation};
+    let nothing = crate::actions::report(requested, 0, false, false, None);
     unsafe {
         let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else {
-            return FileOp::Failed;
+            return nothing;
         };
         let _ = op.SetOwnerWindow(hwnd);
-        if op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD).is_err() || !queue(&op) {
-            return FileOp::Failed;
+        if op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD).is_err() {
+            return nothing;
         }
-        if op.PerformOperations().is_err() {
-            return if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) { FileOp::Cancelled } else { FileOp::Failed };
+        let queued = queue(&op);
+        if queued == 0 {
+            return nothing;
         }
-        if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) { FileOp::Cancelled } else { FileOp::Done }
+        let performed = op.PerformOperations().is_ok();
+        let aborted = op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool());
+        let gone = sources.map(|s| s.iter().filter(|p| !exists(p)).count());
+        crate::actions::report(requested, queued, performed, aborted, gone)
     }
 }
 
 /// Copies (or, for files that were cut, moves) `sources` into folder `dest`. A name that's
 /// taken gets " - Copy" like in Explorer, so nothing is ever replaced.
-pub fn paste_into(hwnd: HWND, sources: &[Vec<u16>], dest: &[u16], cut: bool) -> FileOp {
+pub fn paste_into(hwnd: HWND, sources: &[Vec<u16>], dest: &[u16], cut: bool) -> OpReport {
     use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
-    let Some(folder) = shell_item(dest) else { return FileOp::Failed };
-    file_op(hwnd, FOF_RENAMEONCOLLISION, |op| {
-        let mut any = false;
+    let Some(folder) = shell_item(dest) else { return crate::actions::report(sources.len(), 0, false, false, None) };
+    file_op(hwnd, FOF_RENAMEONCOLLISION, sources.len(), cut.then_some(sources), |op| {
+        let mut queued = 0;
         for s in sources {
             if let Some(item) = shell_item(s) {
                 let r = unsafe {
                     if cut { op.MoveItem(&item, &folder, PCWSTR::null(), None) } else { op.CopyItem(&item, &folder, PCWSTR::null(), None) }
                 };
-                any |= r.is_ok();
+                queued += r.is_ok() as usize;
             }
         }
-        any
+        queued
     })
 }
 
 /// Makes a copy of each item next to it ("Report - Copy.pdf").
-pub fn duplicate(hwnd: HWND, paths: &[&[u8]]) -> FileOp {
+pub fn duplicate(hwnd: HWND, paths: &[&[u8]]) -> OpReport {
     use windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION;
-    file_op(hwnd, FOF_RENAMEONCOLLISION, |op| {
-        let mut any = false;
+    file_op(hwnd, FOF_RENAMEONCOLLISION, paths.len(), None, |op| {
+        let mut queued = 0;
         for p in paths {
             let w = wide_wtf8(p);
             let path = std::path::PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
@@ -482,23 +496,24 @@ pub fn duplicate(hwnd: HWND, paths: &[&[u8]]) -> FileOp {
             let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { continue };
             let pw: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(parent.as_os_str()).collect();
             if let (Some(item), Some(folder)) = (shell_item(&w), shell_item(&pw)) {
-                any |= unsafe { op.CopyItem(&item, &folder, PCWSTR::null(), None) }.is_ok();
+                queued += unsafe { op.CopyItem(&item, &folder, PCWSTR::null(), None) }.is_ok() as usize;
             }
         }
-        any
+        queued
     })
 }
 
 /// Moves the items to the Recycle Bin (Windows asks first only if you set it to).
-pub fn recycle(hwnd: HWND, paths: &[&[u8]]) -> FileOp {
+pub fn recycle(hwnd: HWND, paths: &[&[u8]]) -> OpReport {
     use windows::Win32::UI::Shell::FOFX_RECYCLEONDELETE;
-    file_op(hwnd, FOFX_RECYCLEONDELETE, |op| {
-        let mut any = false;
-        for p in paths {
-            if let Some(item) = shell_item(&wide_wtf8(p)) {
-                any |= unsafe { op.DeleteItem(&item, None) }.is_ok();
+    let wide: Vec<Vec<u16>> = paths.iter().map(|p| wide_wtf8(p)).collect();
+    file_op(hwnd, FOFX_RECYCLEONDELETE, paths.len(), Some(&wide), |op| {
+        let mut queued = 0;
+        for w in &wide {
+            if let Some(item) = shell_item(w) {
+                queued += unsafe { op.DeleteItem(&item, None) }.is_ok() as usize;
             }
         }
-        any
+        queued
     })
 }

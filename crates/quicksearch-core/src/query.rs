@@ -39,7 +39,8 @@ pub(crate) enum Kind {
 pub struct Query {
     /// Name terms first, then path terms (building a path costs more).
     pub(crate) terms: Vec<Term>,
-    /// Lowercased extensions; `None` = any.
+    /// Lowercased extensions; `None` = any, empty = nothing can match (two filters that
+    /// can't both hold, like `ext:pdf ext:jpg` or `file: folder:`).
     pub(crate) ext_in: Option<Vec<Vec<u8>>>,
     pub(crate) ext_out: Vec<Vec<u8>>,
     pub(crate) kind: Kind,
@@ -459,13 +460,24 @@ impl Query {
                         if negate {
                             q.ext_out.extend(list);
                         } else {
-                            q.ext_in.get_or_insert_with(Vec::new).extend(list);
+                            // Like every other filter, a second `ext:` narrows: `ext:pdf;jpg ext:jpg`
+                            // is .jpg only, `ext:pdf ext:jpg` matches nothing. One `ext:` lists
+                            // alternatives (`ext:pdf;jpg`).
+                            q.ext_in = Some(match q.ext_in.take() {
+                                None => list,
+                                Some(had) => had.into_iter().filter(|x| list.contains(x)).collect(),
+                            });
                         }
                         continue;
                     }
                     k @ ("file" | "files" | "folder" | "folders") => {
                         let files = k.starts_with("file") != negate;
-                        q.kind = if files { Kind::Files } else { Kind::Folders };
+                        let kind = if files { Kind::Files } else { Kind::Folders };
+                        if q.kind != Kind::Any && q.kind != kind {
+                            // Files only and folders only: nothing is both.
+                            q.ext_in = Some(Vec::new());
+                        }
+                        q.kind = kind;
                         if !value.is_empty() && q.add_word(value, false, case, opts.match_path)? {
                             if !fuzzy_words.is_empty() {
                                 fuzzy_words.push(' ');
@@ -584,6 +596,14 @@ mod tests {
     }
 
     #[test]
+    fn a_second_filter_narrows() {
+        assert_eq!(p("ext:pdf;jpg ext:jpg;png").ext_in, Some(vec![b"jpg".to_vec()]));
+        assert_eq!(p("alpha ext:pdf ext:jpg").ext_in, Some(vec![]));
+        assert_eq!(p("ext:pdf ext:pdf").ext_in, Some(vec![b"pdf".to_vec()]));
+        assert_eq!(p("folder: file:").ext_in, Some(vec![]));
+    }
+
+    #[test]
     fn parses_words_and_filters() {
         let q = p("report \"annual report\" ext:pdf;.docx !ext:tmp file: !draft windows/system32 todo:");
         assert_eq!(q.ext_in, Some(vec![b"pdf".to_vec(), b"docx".to_vec()]));
@@ -596,6 +616,7 @@ mod tests {
         assert!(q.terms.iter().any(|t| t.negate));
         assert_eq!(p("!folder:").kind, Kind::Files);
         assert_eq!(p("!file:").kind, Kind::Folders);
+        assert_eq!(p("folder: !file:").ext_in, None, "both mean folders");
         assert_eq!(p("*").terms.len(), 0);
         assert_eq!(p("file:config").terms.len(), 1);
     }

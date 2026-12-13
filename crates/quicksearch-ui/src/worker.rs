@@ -3,6 +3,7 @@
 //! [`crate::WM_APP_RESULTS`]. Typing fast queues many queries; only the newest one runs.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -22,10 +23,19 @@ pub enum Job {
     Query { generation: u64, req: QueryRequest, counts: Option<CountsRequest> },
     /// The next page of the current search, from `req.offset`.
     More { generation: u64, req: QueryRequest },
-    /// The search box is empty: list recently opened files.
-    Recent { generation: u64 },
+    /// The search box is empty: list recently opened files, minus what the settings hide.
+    Recent { generation: u64, hide: RecentFilter },
     /// A file was opened from the window: count it in the frecency table.
     Opened(Vec<u8>),
+}
+
+/// What the recent list leaves out, the same as every search does.
+#[derive(Debug, Default)]
+pub struct RecentFilter {
+    /// "Show hidden files" is on.
+    pub hidden: bool,
+    /// From `actions::exclude_needles`.
+    pub excludes: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +61,9 @@ pub struct Batch {
 pub struct Worker {
     tx: Sender<Job>,
     pub done: Arc<Mutex<VecDeque<Batch>>>,
+    /// The newest search's generation, set as it's sent: the search thread checks it between
+    /// steps and drops work for a search that's already been replaced.
+    latest: Arc<AtomicU64>,
 }
 
 /// The fields every search asks for.
@@ -61,17 +74,21 @@ impl Worker {
     pub fn start(wake: impl Fn() + Send + 'static) -> Worker {
         let (tx, rx) = channel();
         let done = Arc::new(Mutex::new(VecDeque::new()));
-        let d = done.clone();
-        std::thread::Builder::new().name("search".into()).spawn(move || run(rx, &d, &wake)).expect("spawn search thread");
-        Worker { tx, done }
+        let latest = Arc::new(AtomicU64::new(0));
+        let (d, l) = (done.clone(), latest.clone());
+        std::thread::Builder::new().name("search".into()).spawn(move || run(rx, &d, &wake, &l)).expect("spawn search thread");
+        Worker { tx, done, latest }
     }
 
     pub fn send(&self, job: Job) {
+        if let Job::Query { generation, .. } | Job::More { generation, .. } | Job::Recent { generation, .. } = &job {
+            self.latest.fetch_max(*generation, Ordering::SeqCst);
+        }
         let _ = self.tx.send(job);
     }
 }
 
-fn run(rx: Receiver<Job>, done: &Mutex<VecDeque<Batch>>, wake: &dyn Fn()) {
+fn run(rx: Receiver<Job>, done: &Mutex<VecDeque<Batch>>, wake: &dyn Fn(), latest: &AtomicU64) {
     let mut conn: Option<Conn> = None;
     let table_path = frecency::default_path();
     let mut table = table_path.as_deref().map(Frecency::load).unwrap_or_default();
@@ -102,18 +119,19 @@ fn run(rx: Receiver<Job>, done: &Mutex<VecDeque<Batch>>, wake: &dyn Fn()) {
         let mut count_req = None;
         let batch = match job {
             Job::Opened(_) => continue,
-            Job::Recent { generation } => recent(&table, generation),
+            Job::Recent { generation, hide } => recent(&table, generation, &hide, &|| latest.load(Ordering::SeqCst) != generation),
             Job::Query { generation, req, counts } => {
                 count_req = counts;
-                search(&mut conn, &table, generation, &req, false)
+                search(&mut conn, &table, generation, &req, false, &|| latest.load(Ordering::SeqCst) != generation)
             }
-            Job::More { generation, req } => search(&mut conn, &table, generation, &req, true),
+            Job::More { generation, req } => search(&mut conn, &table, generation, &req, true, &|| false),
         };
         let generation = batch.generation;
         let ok = batch.error.is_none();
         done.lock().unwrap().push_back(batch);
         wake();
-        let Some(creq) = count_req.filter(|_| ok) else {
+        // A newer search was typed meanwhile: its own counts will come; skip these.
+        let Some(creq) = count_req.filter(|_| ok && latest.load(Ordering::SeqCst) == generation) else {
             continue;
         };
         // One request for all counts; an older service doesn't know it, so count one at a time.
@@ -175,7 +193,8 @@ fn record(table: &mut Frecency, path: Option<&std::path::Path>, opened: &[u8]) {
 
 /// Runs `req` (and pins, for a new search). Reconnects once if the pipe broke, e.g. after
 /// the service restarted.
-fn search(conn: &mut Option<Conn>, table: &Frecency, generation: u64, req: &QueryRequest, append: bool) -> Batch {
+/// `stale`: a newer search replaced this one (skip the extra pin checks).
+fn search(conn: &mut Option<Conn>, table: &Frecency, generation: u64, req: &QueryRequest, append: bool, stale: &dyn Fn() -> bool) -> Batch {
     let mut batch = Batch { generation, append, ..Default::default() };
     for attempt in 0..2 {
         if conn.is_none() {
@@ -188,7 +207,7 @@ fn search(conn: &mut Option<Conn>, table: &Frecency, generation: u64, req: &Quer
             }
         }
         let c = conn.as_mut().unwrap();
-        match run_query(c, table, req, append) {
+        match run_query(c, table, req, append, stale) {
             Ok(b) => {
                 return Batch { generation, append, ..b };
             }
@@ -219,7 +238,7 @@ fn search(conn: &mut Option<Conn>, table: &Frecency, generation: u64, req: &Quer
     batch
 }
 
-fn run_query(c: &mut Conn, table: &Frecency, req: &QueryRequest, append: bool) -> Result<Batch, ClientError> {
+fn run_query(c: &mut Conn, table: &Frecency, req: &QueryRequest, append: bool, stale: &dyn Fn() -> bool) -> Result<Batch, ClientError> {
     let mut rows = Vec::new();
     let header = c.query(req, |row| {
         rows.push(row.clone());
@@ -227,7 +246,7 @@ fn run_query(c: &mut Conn, table: &Frecency, req: &QueryRequest, append: bool) -
     })?;
     let fetched = rows.len() as u32;
     let mut pinned = 0;
-    if !append && pin::applies(req) && !table.entries.is_empty() {
+    if !append && pin::applies(req) && !table.entries.is_empty() && !stale() {
         // A failed pin check only loses the pins: the rows already arrived.
         if let Ok(pins) = pin::pinned(c, table, req, &rows) {
             pinned = pins.len();
@@ -237,15 +256,21 @@ fn run_query(c: &mut Conn, table: &Frecency, req: &QueryRequest, append: bool) -
     Ok(Batch { rows, pinned, fetched, total: header.total, elapsed_us: header.elapsed_us, ..Default::default() })
 }
 
-/// The frecency table's best entries that still exist, read from disk.
-fn recent(table: &Frecency, generation: u64) -> Batch {
+/// The frecency table's best entries that still exist, read from disk, minus hidden files
+/// (unless shown) and the "Never show results from" folders. Stops early once `stale`.
+fn recent(table: &Frecency, generation: u64, hide: &RecentFilter, stale: &dyn Fn() -> bool) -> Batch {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
     let now = frecency::now();
     let mut entries: Vec<_> = table.entries.iter().collect();
     entries.sort_by(|a, b| frecency::score(b, now).total_cmp(&frecency::score(a, now)));
     let mut rows = Vec::new();
     for e in entries {
-        if rows.len() >= RECENT {
+        if rows.len() >= RECENT || stale() {
             break;
+        }
+        if crate::actions::is_excluded(&quicksearch_proto::wtf8::to_string_lossy(&e.path), &hide.excludes) {
+            continue;
         }
         let w = crate::fmt::wide_wtf8(&e.path);
         let os = {
@@ -256,6 +281,9 @@ fn recent(table: &Frecency, generation: u64) -> Batch {
         let Ok(m) = std::fs::metadata(&os) else {
             continue;
         };
+        if !hide.hidden && m.file_attributes() & HIDDEN_OR_SYSTEM != 0 {
+            continue;
+        }
         rows.push(Row {
             path: e.path.clone(),
             is_dir: m.is_dir(),

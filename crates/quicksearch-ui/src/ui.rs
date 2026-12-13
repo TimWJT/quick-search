@@ -42,6 +42,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use crate::actions::{self, PendingOpen};
 use crate::fmt::{self, wide};
 use crate::preview::{Preview, PreviewWorker};
 use crate::settings::{self, KeepFilter, PreviewMode, Settings};
@@ -318,7 +319,9 @@ struct App {
     col_drag: Option<ColDrag>,
     /// Enter was pressed before this search's results came in: open the top result (or show
     /// it in its folder) as soon as they do, instead of a row from the previous search.
-    open_pending: Option<bool>,
+    open_pending: Option<PendingOpen>,
+    /// F5 was pressed: read the previewed file again even if it's the same row and path.
+    preview_refresh: bool,
 }
 
 thread_local! {
@@ -639,6 +642,7 @@ unsafe fn create_children(hwnd: HWND, inst: HINSTANCE) {
             update_event: Arc::new(Mutex::new(None)),
             search_due: false,
             open_pending: None,
+            preview_refresh: false,
             col_drag: None,
         };
         APP.with(|c| *c.borrow_mut() = Some(app));
@@ -1381,7 +1385,10 @@ fn hide(hwnd: HWND) {
     // A shortcut being recorded: stop, so the open/close shortcut (off while recording) is back on.
     sheet::end_edit(hwnd);
     remember_rect(hwnd);
-    with(|a| a.hidden_at = Some(std::time::Instant::now()));
+    with(|a| {
+        a.hidden_at = Some(std::time::Instant::now());
+        a.open_pending = None;
+    });
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -2383,18 +2390,14 @@ fn combine(parts: &[&str]) -> String {
 
 /// Search terms that leave out hidden and system files (unless included) and the
 /// "Never show results from" folders: `!"\node_modules\"` hides everything inside one.
-fn hide_clause(s: &Settings) -> String {
+/// A `hidden:` or `!hidden:` typed in the box (`typed_hidden`) wins over the setting.
+fn hide_clause(s: &Settings, typed_hidden: bool) -> String {
     let mut out = Vec::new();
-    if !s.hidden {
+    if !s.hidden && !typed_hidden {
         out.push("!hidden:".to_owned());
     }
-    for f in s.excludes() {
-        let f = f.trim().trim_matches('\\').replace('"', "");
-        if f.is_empty() {
-            continue;
-        }
-        let lead = if f.contains(':') { "" } else { "\\" };
-        out.push(format!("!\"{lead}{f}\\\""));
+    for n in actions::exclude_needles(&s.excludes()) {
+        out.push(format!("!\"{n}\""));
     }
     out.join(" ")
 }
@@ -2404,20 +2407,24 @@ fn start_search(hwnd: HWND) {
     let Some(edit) = with(|a| a.edit) else { return };
     track();
     let raw_text = search_text(edit);
+    // A half-typed "phrase is searched as if closed, so the filters added below stay filters.
+    let typed = actions::close_quote(&raw_text);
     with(|a| {
         a.generation += 1;
         a.loading_more = false;
         a.search_due = false;
+        a.open_pending = None;
         a.match_terms = theme::extract_match_terms(&raw_text);
         let date = a.date_filter.map(|i| DATES[i].1).unwrap_or("");
         let size = a.size_filter.map(|i| SIZES[i].1).unwrap_or("");
-        let base = combine(&[&raw_text, date, size]);
+        let base = combine(&[&typed, date, size]);
         let text = combine(&[&base, a.filter.query_clause()]);
         if text.is_empty() {
             a.counts.clear();
-            a.worker.send(Job::Recent { generation: a.generation });
+            let hide = worker::RecentFilter { hidden: a.settings.hidden, excludes: actions::exclude_needles(&a.settings.excludes()) };
+            a.worker.send(Job::Recent { generation: a.generation, hide });
         } else {
-            let hide = hide_clause(&a.settings);
+            let hide = hide_clause(&a.settings, actions::mentions_hidden(&raw_text));
             let counts = if a.settings.type_counts && !base.is_empty() {
                 Some(quicksearch_proto::CountsRequest {
                     base: combine(&[&base, &hide]),
@@ -2494,7 +2501,15 @@ fn apply_batch(b: Batch) {
         }
         a.error = b.error.clone();
         if b.error.is_some() && !b.recent && !b.append {
+            // The rows on screen are from an older search: drop them so nothing acts on them,
+            // and the empty list shows the error.
             a.open_pending = None;
+            a.loaded_generation = b.generation;
+            a.rows.clear();
+            a.pinned = 0;
+            a.fetched = 0;
+            a.total = 0;
+            a.recent = false;
         }
         if b.append {
             a.loading_more = false;
@@ -2521,8 +2536,15 @@ fn apply_batch(b: Batch) {
         return;
     };
     let (list, n, append) = update;
-    let pending =
-        if append { None } else { with(|a| if a.loaded_generation == a.generation { a.open_pending.take() } else { None }).flatten() };
+    let pending = if append {
+        None
+    } else {
+        with(|a| {
+            let visible = unsafe { IsWindowVisible(a.hwnd) }.as_bool();
+            if a.loaded_generation == a.generation { actions::take_pending(&mut a.open_pending, a.generation, visible, n) } else { None }
+        })
+        .flatten()
+    };
     let flags = if append { LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL } else { 0 };
     send(list, LVM_SETITEMCOUNT, n, flags as isize);
     if !append {
@@ -2539,9 +2561,7 @@ fn apply_batch(b: Batch) {
         queue_preview();
     }
     update_status();
-    if let Some(in_folder) = pending
-        && n > 0
-    {
+    if let Some(in_folder) = pending {
         open_selected(in_folder);
     }
 }
@@ -2652,26 +2672,38 @@ fn selected_rows(fallback_first: bool) -> Vec<usize> {
     out
 }
 
+/// Whether the rows on screen are this search's (not an older one's still showing while it loads).
+fn rows_current() -> bool {
+    with(|a| actions::rows_current(a.generation, a.loaded_generation, a.search_due)).unwrap_or(false)
+}
+
+/// The paths of `rows`, the one way every action gets them. Empty while the rows on screen are
+/// from an older search, so nothing opens, moves or deletes a file from a stale list.
 fn paths_of(rows: &[usize]) -> Vec<Vec<u8>> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    if !rows_current() {
+        flash_status("Still searching…");
+        return Vec::new();
+    }
     with(|a| rows.iter().filter_map(|&i| a.rows.get(i).map(|r| r.path.clone())).collect()).unwrap_or_default()
 }
 
 /// Enter: open the selected items (at most 10). Ctrl+Enter: show them in their folder.
 fn open_selected(in_folder: bool) {
     let Some(hwnd) = with(|a| a.hwnd) else { return };
-    // Nothing picked by hand and the shown rows are from an older search: wait for this one.
-    if selected_rows(false).is_empty() {
-        let (due, stale) = with(|a| (a.search_due, a.loaded_generation != a.generation)).unwrap_or((false, false));
-        if due || stale {
-            with(|a| a.open_pending = Some(in_folder));
-            if due {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
-                }
-                start_search(hwnd);
+    // The shown rows (and any row picked among them) are from an older search: open this
+    // search's top result once it's in instead.
+    if !rows_current() {
+        if with(|a| a.search_due).unwrap_or(false) {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
             }
-            return;
+            start_search(hwnd);
         }
+        with(|a| a.open_pending = Some(PendingOpen { generation: a.generation, in_folder }));
+        return;
     }
     let rows = selected_rows(true);
     let paths = paths_of(&rows);
@@ -2767,6 +2799,7 @@ fn parent_folder(path: &[u8]) -> Option<Vec<u16>> {
 /// " - Copy". Needs a row picked by hand (never the top one by default), and asks before a move.
 fn paste_files(hwnd: HWND) {
     let rows = selected_rows(false);
+    let seq = shell::clipboard_seq();
     let (files, cut) = shell::clipboard_files(hwnd);
     if files.is_empty() {
         flash_status("Nothing to paste: copy a file first");
@@ -2784,19 +2817,21 @@ fn paste_files(hwnd: HWND) {
     {
         return;
     }
-    match shell::paste_into(hwnd, &files, &dest, cut) {
-        shell::FileOp::Done => {
-            if cut {
-                // Like Explorer: cut files are pasted once, then the clipboard is cleared.
-                shell::clear_clipboard_files(hwnd, &files);
-            }
-            sfx(Sfx::Bind);
-            flash_status(&format!("{} {} into {name}", if cut { "Moved" } else { "Pasted" }, plural(files.len(), "item")));
-            refresh_soon(hwnd);
-        }
-        shell::FileOp::Cancelled => refresh_soon(hwnd),
-        shell::FileOp::Failed => flash_status("Couldn't paste there"),
+    let r = shell::paste_into(hwnd, &files, &dest, cut);
+    if r.done == 0 && r.known && !r.cancelled {
+        flash_status("Couldn't paste there");
+        return;
     }
+    if r.all_done() {
+        if cut {
+            // Like Explorer: cut files are pasted once, then the clipboard is cleared, unless
+            // something newer was copied meanwhile. After a partial move it's left as it was.
+            shell::clear_clipboard_if_unchanged(hwnd, seq);
+        }
+        sfx(Sfx::Bind);
+    }
+    flash_status(&r.message(if cut { "Moved" } else { "Pasted" }, &format!(" into {name}")));
+    refresh_soon(hwnd);
 }
 
 /// Alt+Shift+D: a copy of each selected item next to it ("Report - Copy.pdf").
@@ -2806,15 +2841,16 @@ fn duplicate_selected(hwnd: HWND) {
     if refs.is_empty() {
         return;
     }
-    match shell::duplicate(hwnd, &refs) {
-        shell::FileOp::Done => {
-            sfx(Sfx::Bind);
-            flash_status(&format!("Duplicated {}", plural(refs.len(), "item")));
-            refresh_soon(hwnd);
-        }
-        shell::FileOp::Cancelled => refresh_soon(hwnd),
-        shell::FileOp::Failed => flash_status("Couldn't duplicate that"),
+    let r = shell::duplicate(hwnd, &refs);
+    if r.done == 0 && r.known && !r.cancelled {
+        flash_status("Couldn't duplicate that");
+        return;
     }
+    if r.all_done() {
+        sfx(Sfx::Bind);
+    }
+    flash_status(&r.message("Duplicated", ""));
+    refresh_soon(hwnd);
 }
 
 /// Delete: moves the selected items to the Recycle Bin (Ctrl+Z in Explorer brings them back).
@@ -2824,15 +2860,16 @@ fn delete_selected(hwnd: HWND) {
     if refs.is_empty() {
         return;
     }
-    match shell::recycle(hwnd, &refs) {
-        shell::FileOp::Done => {
-            sfx(Sfx::Del);
-            flash_status(&format!("Moved {} to the Recycle Bin", plural(refs.len(), "item")));
-            refresh_soon(hwnd);
-        }
-        shell::FileOp::Cancelled => refresh_soon(hwnd),
-        shell::FileOp::Failed => flash_status("Couldn't move that to the Recycle Bin"),
+    let r = shell::recycle(hwnd, &refs);
+    if r.done == 0 && r.known && !r.cancelled {
+        flash_status("Couldn't move that to the Recycle Bin");
+        return;
     }
+    if r.all_done() {
+        sfx(Sfx::Del);
+    }
+    flash_status(&r.message("Moved", " to the Recycle Bin"));
+    refresh_soon(hwnd);
 }
 
 fn copy_folder_paths(paths: &[Vec<u8>]) {
@@ -2875,7 +2912,8 @@ fn open_terminal_for_paths(paths: &[Vec<u8>]) {
 }
 
 fn open_row(index: usize) {
-    let Some((hwnd, path)) = with(|a| a.rows.get(index).map(|r| (a.hwnd, r.path.clone()))).flatten() else {
+    let Some(hwnd) = with(|a| a.hwnd) else { return };
+    let Some(path) = paths_of(&[index]).into_iter().next() else {
         return;
     };
     remember_search();
@@ -2939,6 +2977,9 @@ fn show_context_menu(at: Option<POINT>) {
         p
     });
     let paths = paths_of(&rows);
+    if paths.is_empty() {
+        return;
+    }
     let refs: Vec<&[u8]> = paths.iter().map(|p| p.as_slice()).collect();
     match shell::context_menu(hwnd, &refs, Some(pt), key_down(VK_SHIFT)) {
         Picked::OpenFolder => {
@@ -2997,8 +3038,15 @@ fn request_preview() {
             }
             return;
         };
-        let path = a.rows[row].path.clone();
-        if a.preview_row == Some(row) && a.shown_preview.as_ref().is_some_and(|p| p.path == path) {
+        let r = &a.rows[row];
+        let path = r.path.clone();
+        // Same row, same file, unchanged since it was read (an edit in place changes its date
+        // or size), and no F5: keep what's shown.
+        let same = a.shown_preview.as_ref().is_some_and(|p| {
+            p.path == path && r.modified.is_none_or(|m| m == p.modified) && (r.is_dir || r.size.is_none() || r.size == p.size)
+        });
+        let refresh = std::mem::take(&mut a.preview_refresh);
+        if a.preview_row == Some(row) && same && !refresh {
             return;
         }
         a.preview_row = Some(row);
@@ -3069,7 +3117,22 @@ fn toggle_preview() {
 }
 
 fn preview_action_click(hit: PreviewHit) {
-    let Some((hwnd, path)) = with(|a| a.shown_preview.as_ref().map(|p| (a.hwnd, p.path.clone()))).flatten() else {
+    // Only once the preview shown is the one for the row now picked (moving from A to B, A's
+    // buttons stay on screen until B's preview comes in).
+    let target = preview_target();
+    let Some(shown) = with(|a| {
+        let p = a.shown_preview.as_ref()?;
+        let current = p.generation == a.preview_generation
+            && a.preview_row == target
+            && actions::rows_current(a.generation, a.loaded_generation, a.search_due)
+            && target.and_then(|i| a.rows.get(i)).is_some_and(|r| r.path == p.path);
+        Some(current.then(|| (a.hwnd, p.path.clone())))
+    })
+    .flatten() else {
+        return;
+    };
+    let Some((hwnd, path)) = shown else {
+        flash_status("Still loading the preview…");
         return;
     };
     match hit {
@@ -3374,6 +3437,7 @@ fn global_key(hwnd: HWND, vk: u16) -> bool {
     }
     // Search again: F5
     if !ctrl && !alt && vk == VK_F5.0 {
+        with(|a| a.preview_refresh = true);
         start_search(hwnd);
         return true;
     }

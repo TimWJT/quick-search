@@ -1,0 +1,212 @@
+//! Rules for when a result row may be acted on, and what a file operation really did. Kept
+//! free of windows and shell calls so the timing rules can be tested on their own.
+
+/// Whether the rows on screen belong to the search in the box. While a newer search is due
+/// or loading, the rows are from an older one and nothing may open, move or delete them.
+pub fn rows_current(generation: u64, loaded_generation: u64, search_due: bool) -> bool {
+    !search_due && loaded_generation == generation
+}
+
+/// Enter pressed before a search's results came in: open (or show in its folder) its top
+/// result once they do. Tied to that one search, so a later search can't trigger it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingOpen {
+    pub generation: u64,
+    pub in_folder: bool,
+}
+
+/// What to do when a first page arrives: run the queued Enter only if it was for this very
+/// search, the window is still showing and there is a row to open.
+pub fn take_pending(pending: &mut Option<PendingOpen>, batch_generation: u64, visible: bool, rows: usize) -> Option<bool> {
+    let p = pending.take()?;
+    (p.generation == batch_generation && visible && rows > 0).then_some(p.in_folder)
+}
+
+/// What a copy, move, duplicate or recycle actually did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpReport {
+    /// Items asked for.
+    pub requested: usize,
+    /// Items known to be done.
+    pub done: usize,
+    /// The user cancelled Windows' dialog (or Windows skipped some items).
+    pub cancelled: bool,
+    /// `done` is checked, not assumed (false: some items may or may not have been done).
+    pub known: bool,
+}
+
+impl OpReport {
+    pub fn all_done(&self) -> bool {
+        self.known && !self.cancelled && self.done == self.requested
+    }
+
+    /// The status line for it, e.g. "Moved 2 of 3 items into Docs (1 skipped)".
+    /// `verb` is past tense ("Moved"), `tail` follows the count (" into Docs", " to the Recycle Bin").
+    pub fn message(&self, verb: &str, tail: &str) -> String {
+        let n = self.requested;
+        if self.all_done() {
+            return format!("{verb} {}{tail}", plural(n));
+        }
+        if !self.known {
+            return format!("{verb} some of {}{tail}: check the folder", plural(n));
+        }
+        if self.done == 0 {
+            return if self.cancelled { "Cancelled: nothing changed".to_owned() } else { format!("Nothing {}", verb.to_lowercase()) };
+        }
+        let skipped = n - self.done.min(n);
+        let why = if self.cancelled { "cancelled" } else { "skipped" };
+        format!("{verb} {} of {}{tail} ({skipped} {why})", self.done, plural(n))
+    }
+}
+
+/// Works out an `OpReport`. `queued`: items Windows accepted. `performed`: the operation ran
+/// without an error. `aborted`: Windows says some were cancelled or skipped. `gone`: for a move
+/// or recycle, how many sources are no longer where they were (the true count of done items).
+pub fn report(requested: usize, queued: usize, performed: bool, aborted: bool, gone: Option<usize>) -> OpReport {
+    match gone {
+        Some(g) => OpReport { requested, done: g.min(requested), cancelled: aborted, known: true },
+        // A copy leaves the sources in place, so it can only be counted when nothing went wrong.
+        None if performed && !aborted => OpReport { requested, done: queued, cancelled: false, known: true },
+        None if queued == 0 => OpReport { requested, done: 0, cancelled: aborted, known: true },
+        None => OpReport { requested, done: 0, cancelled: aborted, known: false },
+    }
+}
+
+/// The path pieces a "Never show results from" folder hides: `node_modules` hides anything
+/// under a folder of that name (`\node_modules\`), `C:\Temp` hides that one folder.
+pub fn exclude_needles(excludes: &[String]) -> Vec<String> {
+    excludes
+        .iter()
+        .filter_map(|f| {
+            let f = f.trim().trim_matches('\\').replace('"', "");
+            if f.is_empty() {
+                return None;
+            }
+            let lead = if f.contains(':') { "" } else { "\\" };
+            Some(format!("{lead}{f}\\"))
+        })
+        .collect()
+}
+
+/// Whether `path` is inside one of the folders `needles` hide (as `exclude_needles` gives them).
+pub fn is_excluded(path: &str, needles: &[String]) -> bool {
+    let path = path.to_lowercase();
+    needles.iter().any(|n| path.contains(&n.to_lowercase()))
+}
+
+/// The search box text, with an unfinished `"phrase` closed, so the filters added after it
+/// (hidden files, excluded folders, type) stay filters instead of becoming part of the phrase.
+pub fn close_quote(text: &str) -> String {
+    if text.matches('"').count() % 2 == 1 { format!("{text}\"") } else { text.to_owned() }
+}
+
+/// Whether the typed text has its own `hidden:` or `!hidden:`, which then wins over the
+/// "Show hidden files" setting.
+pub fn mentions_hidden(text: &str) -> bool {
+    let mut quoted = false;
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c == '"' {
+            quoted = !quoted;
+            cur.push(c);
+        } else if c.is_whitespace() && !quoted {
+            tokens.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    tokens.push(cur);
+    tokens.iter().any(|t| t.trim_start_matches(['!', '-']).eq_ignore_ascii_case("hidden:"))
+}
+
+fn plural(n: usize) -> String {
+    if n == 1 { "1 item".to_owned() } else { format!("{n} items") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_from_an_older_search_are_not_current() {
+        assert!(rows_current(4, 4, false));
+        assert!(!rows_current(5, 4, false), "a newer search is loading");
+        assert!(!rows_current(4, 4, true), "typed text not searched yet");
+    }
+
+    #[test]
+    fn pending_open_runs_only_for_its_own_search_while_shown() {
+        let mut p = Some(PendingOpen { generation: 7, in_folder: true });
+        assert_eq!(take_pending(&mut p, 7, true, 3), Some(true));
+        assert!(p.is_none());
+
+        let mut p = Some(PendingOpen { generation: 7, in_folder: false });
+        assert_eq!(take_pending(&mut p, 8, true, 3), None, "a replacement search");
+        let mut p = Some(PendingOpen { generation: 7, in_folder: false });
+        assert_eq!(take_pending(&mut p, 7, false, 3), None, "window hidden meanwhile");
+        let mut p = Some(PendingOpen { generation: 7, in_folder: false });
+        assert_eq!(take_pending(&mut p, 7, true, 0), None, "no results");
+        assert_eq!(take_pending(&mut None, 7, true, 3), None);
+    }
+
+    #[test]
+    fn a_move_with_a_missing_item_reports_the_true_count() {
+        // Two cut files, one already gone before the paste: Windows accepts one and moves it.
+        let r = report(2, 1, true, false, Some(1));
+        assert!(!r.all_done());
+        assert_eq!(r.message("Moved", " into Docs"), "Moved 1 of 2 items into Docs (1 skipped)");
+    }
+
+    #[test]
+    fn excluded_folders_match_like_the_search_clause() {
+        let n = exclude_needles(&["node_modules".into(), "C:\\Temp\\".into(), "  ".into()]);
+        assert_eq!(n, vec!["\\node_modules\\".to_owned(), "C:\\Temp\\".to_owned()]);
+        assert!(is_excluded("D:\\code\\app\\Node_Modules\\x.js", &n));
+        assert!(is_excluded("c:\\temp\\a.txt", &n));
+        assert!(!is_excluded("D:\\code\\node_modules_backup.txt", &n));
+        assert!(!is_excluded("D:\\Temp\\a.txt", &n));
+    }
+
+    #[test]
+    fn an_unfinished_quote_is_closed() {
+        assert_eq!(close_quote("\"alpha"), "\"alpha\"");
+        assert_eq!(close_quote("\"alpha\""), "\"alpha\"");
+        assert_eq!(close_quote("alpha"), "alpha");
+        assert_eq!(close_quote("\"a b\" \"c"), "\"a b\" \"c\"");
+    }
+
+    #[test]
+    fn typed_hidden_is_found() {
+        assert!(mentions_hidden("notes hidden:"));
+        assert!(mentions_hidden("!HIDDEN: notes"));
+        assert!(!mentions_hidden("hidden notes"));
+        assert!(!mentions_hidden("\"x hidden:\""));
+    }
+
+    #[test]
+    fn a_full_move_is_done() {
+        let r = report(3, 3, true, false, Some(3));
+        assert!(r.all_done());
+        assert_eq!(r.message("Moved", " into Docs"), "Moved 3 items into Docs");
+    }
+
+    #[test]
+    fn cancelling_after_the_first_item_says_so() {
+        let r = report(3, 3, false, true, Some(1));
+        assert_eq!(r.message("Moved", " to the Recycle Bin"), "Moved 1 of 3 items to the Recycle Bin (2 cancelled)");
+        let r = report(3, 3, false, true, Some(0));
+        assert_eq!(r.message("Moved", ""), "Cancelled: nothing changed");
+    }
+
+    #[test]
+    fn a_copy_is_counted_only_when_nothing_went_wrong() {
+        assert!(report(2, 2, true, false, None).all_done());
+        let r = report(2, 1, true, false, None);
+        assert_eq!(r.message("Pasted", " into Docs"), "Pasted 1 of 2 items into Docs (1 skipped)");
+        let r = report(2, 2, false, true, None);
+        assert!(!r.known);
+        assert_eq!(r.message("Pasted", " into Docs"), "Pasted some of 2 items into Docs: check the folder");
+        assert_eq!(report(2, 0, false, false, None).message("Duplicated", ""), "Nothing duplicated");
+    }
+}
