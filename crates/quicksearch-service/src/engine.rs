@@ -76,6 +76,9 @@ pub struct Engine {
     snapshot: Option<PathBuf>,
     /// `Watcher::applied` at the last save.
     saved_at: Mutex<(u64, Instant)>,
+    /// The index has changes the snapshot lacks that the watcher's counters don't show: journal
+    /// changes replayed at startup, or a save that failed. Cleared by a successful save.
+    dirty: AtomicBool,
     /// Big-reply slots in use (see [`BIG_SLOTS`]).
     big_replies: Arc<AtomicUsize>,
     small_reply: usize,
@@ -111,6 +114,7 @@ impl Engine {
             watcher: Mutex::new(None),
             snapshot,
             saved_at: Mutex::new((0, Instant::now())),
+            dirty: AtomicBool::new(false),
             big_replies: Arc::default(),
             small_reply: SMALL_REPLY,
             last_used: Mutex::new(Instant::now()),
@@ -135,6 +139,7 @@ impl Engine {
             watcher: Mutex::new(None),
             snapshot: None,
             saved_at: Mutex::new((0, Instant::now())),
+            dirty: AtomicBool::new(false),
             big_replies: Arc::default(),
             small_reply,
             last_used: Mutex::new(Instant::now()),
@@ -165,6 +170,10 @@ impl Engine {
                 let (state, detail) = match r {
                     DriveStart::Resumed { changes } => {
                         log(&format!("{label}: resumed, {changes} journal changes since the snapshot"));
+                        if changes > 0 {
+                            // Saved with the next periodic save (or at stop), not right now.
+                            self.dirty.store(true, Ordering::SeqCst);
+                        }
                         (VolumeState::Ready, String::new())
                     }
                     DriveStart::Read(s) => {
@@ -249,18 +258,18 @@ impl Engine {
         if self.watcher_failed() {
             return false; // never save an index a panic may have left half-updated
         }
-        let Some(applied) = self.watcher.lock().unwrap().as_ref().map(Watcher::applied) else {
+        let Some(rev) = self.watcher.lock().unwrap().as_ref().map(revision) else {
             return false;
         };
         let (last, when) = *self.saved_at.lock().unwrap();
-        let due = applied != last && when.elapsed() >= SAVE_EVERY;
+        let due = save_due(rev, last, self.dirty.load(Ordering::SeqCst)) && when.elapsed() >= SAVE_EVERY;
         if due {
-            self.save(applied);
+            self.save(rev);
         }
         due
     }
 
-    /// `applied`: `Watcher::applied` as of the index being saved.
+    /// `applied`: [`revision`] as of the index being saved.
     fn save(&self, applied: u64) {
         let Some(path) = &self.snapshot else { return };
         // Held for the whole save: the periodic save and the one at stop must not share the
@@ -273,9 +282,12 @@ impl Engine {
             Ok(()) => {
                 log(&format!("snapshot saved in {} ms", t.elapsed().as_millis()));
                 *saved = (applied, Instant::now());
+                self.dirty.store(false, Ordering::SeqCst);
             }
             Err(e) => {
                 log(&format!("snapshot save failed: {e}"));
+                // Retried by the next periodic save or at stop, even with no new changes.
+                self.dirty.store(true, Ordering::SeqCst);
                 // Keep saved.0 unchanged so shutdown() knows the snapshot is still dirty,
                 // while bumping the timestamp so periodic saves back off for SAVE_EVERY.
                 saved.1 = Instant::now();
@@ -293,9 +305,10 @@ impl Engine {
             return; // a panic may have left the index half-updated: keep the last good snapshot
         }
         // Final count, after every watcher thread has applied its last batch.
-        let applied = w.stop();
-        if applied != self.saved_at.lock().unwrap().0 {
-            self.save(applied);
+        let rereads = w.rereads();
+        let rev = w.stop() + rereads;
+        if save_due(rev, self.saved_at.lock().unwrap().0, self.dirty.load(Ordering::SeqCst)) {
+            self.save(rev);
         }
     }
 
@@ -435,5 +448,30 @@ impl Engine {
         frames.push(Response::End.encode());
         reply.frames = frames;
         reply
+    }
+}
+
+/// How far the watcher has changed the index: journal changes applied plus drives read again
+/// (a reread replaces a drive without counting as applied changes). Only grows.
+fn revision(w: &Watcher) -> u64 {
+    w.applied() + w.rereads()
+}
+
+/// Whether the snapshot is behind the index: changed since `last_saved` (a [`revision`]) or
+/// marked dirty (startup replay, a failed save).
+fn save_due(rev: u64, last_saved: u64, dirty: bool) -> bool {
+    dirty || rev != last_saved
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::save_due;
+
+    #[test]
+    fn replay_reread_and_failed_saves_are_saved_later() {
+        assert!(!save_due(0, 0, false), "nothing changed");
+        assert!(save_due(0, 0, true), "replayed at startup, or the first save failed");
+        assert!(save_due(1, 0, false), "a drive was read again");
+        assert!(save_due(5, 3, false));
     }
 }

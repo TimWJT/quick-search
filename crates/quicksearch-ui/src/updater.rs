@@ -77,8 +77,17 @@ pub fn parse_tag(location: &str) -> Option<Version> {
 pub fn latest() -> Result<Option<Version>, String> {
     let path = format!("{REPO_PATH}/releases/latest");
     let resp = http_get(REPO_HOST, &path, false, 20_000, 0)?;
-    match resp.status {
-        301 | 302 | 303 | 307 | 308 => Ok(resp.location.as_deref().and_then(parse_tag)),
+    read_latest(resp.status, resp.location.as_deref())
+}
+
+/// The answer to `/releases/latest`: a redirect to the newest release's tag, or 404 when
+/// there is none. A redirect without a version it can read is an error, never "up to date".
+fn read_latest(status: u32, location: Option<&str>) -> Result<Option<Version>, String> {
+    match status {
+        301 | 302 | 303 | 307 | 308 => match location.and_then(parse_tag) {
+            Some(v) => Ok(Some(v)),
+            None => Err("GitHub's answer had no version this app can read.".into()),
+        },
         404 => Ok(None),
         code => Err(format!("GitHub returned unexpected HTTP {code}.")),
     }
@@ -358,6 +367,16 @@ fn verify_p256_hash(hash: &[u8; 32], sig: &[u8], pub_xy: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_answer_is_not_up_to_date() {
+        let v = read_latest(302, Some("https://github.com/x/y/releases/tag/v2.3.0")).unwrap();
+        assert_eq!(v, Version::parse("2.3.0"));
+        assert!(read_latest(302, None).is_err(), "no Location header");
+        assert!(read_latest(302, Some("https://github.com/x/y/releases/tag/nightly")).is_err(), "a tag that isn't a version");
+        assert_eq!(read_latest(404, None), Ok(None), "nothing published");
+        assert!(read_latest(500, None).is_err());
+    }
 
     #[test]
     fn parses_versions_and_tags() {

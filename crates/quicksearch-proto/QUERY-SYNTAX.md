@@ -19,9 +19,10 @@ The syntax matches v1 (the C# version) and stays close to Everything's, so `es.e
 
 | Syntax | Meaning |
 |---|---|
-| `ext:pdf;docx` | Extension is one of these (`;`, `,` or `\|` separate them; a leading `.` or `*.` is ignored). `!ext:` excludes. |
+| `ext:pdf;docx` | Extension is one of these (`;`, `,` or `\|` separate them; a leading `.` or `*.` is ignored). `!ext:` excludes. Like every filter, a second `ext:` narrows: `ext:pdf;jpg ext:jpg` is `.jpg` only, and `ext:pdf ext:jpg` matches nothing. |
 | `file:` / `files:` | Files only. `!file:` means folders only. |
-| `folder:` / `folders:` | Folders only. `!folder:` means files only. |
+| `folder:` / `folders:` | Folders only. `!folder:` means files only. `file: folder:` matches nothing. |
+| `hidden:` | Hidden or system entries only. `!hidden:` leaves them out. In the window, a typed `hidden:` or `!hidden:` wins over the "Show hidden files" setting. |
 | `size:>10mb`, `size:<1k`, `size:1mb..5mb`, `size:0` | Size in bytes. Units `b`, `k`/`kb`, `m`/`mb`, `g`/`gb`, `t`/`tb`, in powers of 1024 (same as Everything). Comparisons: `>`, `>=`, `<`, `<=`, `=` (the default), and `a..b` for an inclusive range. Folders have no size, so they never match until folder sizes exist. |
 | `dm:today`, `dm:yesterday`, `dm:thisweek`, `dm:>2026-01-01`, `dm:2026-01..2026-03`, `dm:<7d` | Date modified, local time. Dates are `YYYY`, `YYYY-MM` or `YYYY-MM-DD`; a partial date covers its whole year or month. Comparisons are the same as `size:`. |
 | | **Absolute dates compare dates:** `dm:>2026-01-01` means after that date, `dm:<2026-01-01` before it. |
@@ -35,7 +36,7 @@ The `size:`, `dm:` and `dc:` filters parse from M1 but only match once M4 fills 
 - `match_case`: words compare case-sensitively.
 - `match_path`: every plain word matches against the full path.
 - `regex`: the whole text is one regular expression and no other syntax applies.
-- `fuzzy` (protocol v2, bit `0x10`; `qs -f`): with relevance order, when the plain name words match fewer than 20 names exactly, the service adds up to 200 names that contain the words' letters in order (like fzf), after the exact matches. Filters still apply. Ignored with `regex` and with other sort orders.
+- `fuzzy` (protocol v2, bit `0x10`; `qs -f`): with relevance order, when the plain name words match fewer than 20 names exactly, the service adds up to 25 names that contain the words' letters in order (like fzf), after the exact matches. Filters still apply. Ignored with `regex` and with other sort orders. Fuzzy matches ignore `match_case`, are added only to the first page (`offset` 0), and the type filter counts include exact matches only.
 
 ## Relevance order
 

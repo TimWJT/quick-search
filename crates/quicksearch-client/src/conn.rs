@@ -165,7 +165,8 @@ impl Conn {
     }
 
     /// Waits, up to `within`, while the service is still loading its index (queries answer
-    /// [`ErrorCode::NotReady`] until then). Other errors are left for the real query to report.
+    /// [`ErrorCode::NotReady`] until then). Past `within` it returns that `NotReady` error, and
+    /// any other error at once: it never says ready when the service isn't.
     pub fn wait_ready(&mut self, within: Duration) -> Result<(), ClientError> {
         let probe = quicksearch_proto::QueryRequest {
             text: "quicksearch-ready-probe".into(),
@@ -175,13 +176,11 @@ impl Conn {
         };
         let until = Instant::now() + within;
         loop {
-            match self.query(&probe, |_| Ok(())) {
-                Err(ClientError::Service(e)) if e.code == ErrorCode::NotReady && Instant::now() < until => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                Err(e @ (ClientError::Io(_) | ClientError::Protocol(_))) => return Err(e),
-                _ => return Ok(()),
+            let r = self.query(&probe, |_| Ok(())).map(|_| ());
+            if !retry_probe(&r, Instant::now() < until) {
+                return r;
             }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -235,9 +234,30 @@ impl Conn {
     }
 }
 
+/// Whether a readiness probe should ask again: only while the service says it's still loading
+/// and there's time left.
+fn retry_probe(r: &Result<(), ClientError>, time_left: bool) -> bool {
+    time_left && is_not_ready(r)
+}
+
+/// The service answered that it's still loading its index.
+pub fn is_not_ready<T>(r: &Result<T, ClientError>) -> bool {
+    matches!(r, Err(ClientError::Service(e)) if e.code == ErrorCode::NotReady)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probe_never_reports_ready_on_timeout() {
+        let not_ready = || Err(ClientError::Service(ErrorReply { code: ErrorCode::NotReady, message: String::new() }));
+        assert!(retry_probe(&not_ready(), true));
+        assert!(!retry_probe(&not_ready(), false), "out of time: returned as the error it is");
+        assert!(!retry_probe(&Ok(()), true));
+        let other = Err(ClientError::Service(ErrorReply { code: ErrorCode::Internal, message: String::new() }));
+        assert!(!retry_probe(&other, true), "an unexpected error is returned, not retried");
+    }
 
     /// A file this test creates is owned by the user running it: untrusted, unless the test runs
     /// elevated (then Administrators owns it).

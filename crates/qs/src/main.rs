@@ -82,13 +82,23 @@ fn service(cli: &args::Cli) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let r = &cli.request;
+    // Started a moment ago by someone else and still loading its index: wait for it, like the
+    // window does, instead of failing on the first request.
+    let ready = |conn: &mut quicksearch_client::Conn| conn.wait_ready(std::time::Duration::from_secs(10));
     let out = io::stdout();
     let mut w = BufWriter::with_capacity(1 << 16, out.lock());
     // Frecent files the window opened go first (read-only here; only the window records).
     let pins = match quicksearch_client::frecency::default_path() {
         Some(p) if !cli.no_pin && quicksearch_client::pin::applies(r) => {
             let table = quicksearch_client::Frecency::load(&p);
-            match quicksearch_client::pin::pinned(&mut conn, &table, r, &[]) {
+            let mut got = quicksearch_client::pin::pinned(&mut conn, &table, r, &[]);
+            if quicksearch_client::is_not_ready(&got) {
+                if let Err(e) = ready(&mut conn) {
+                    return fail(e);
+                }
+                got = quicksearch_client::pin::pinned(&mut conn, &table, r, &[]);
+            }
+            match got {
                 Ok(pins) => pins,
                 Err(e) => return fail(e),
             }
@@ -96,38 +106,73 @@ fn service(cli: &args::Cli) -> ExitCode {
         _ => Vec::new(),
     };
     let mut shown = 0usize;
+    // A write that failed for a reason other than the reader closing early (`| select -first 5`).
+    let mut write_err: Option<io::Error> = None;
     let print = |w: &mut BufWriter<_>, row: &quicksearch_proto::Row| -> io::Result<()> {
         if cli.json { write_json(w, row) } else { writeln!(w, "{}", row.path_lossy()) }
     };
     let max = r.max as usize;
     for row in pins.iter().take(max) {
-        let _ = print(&mut w, row);
+        if let Err(e) = print(&mut w, row) {
+            return write_failed(e);
+        }
         shown += 1;
     }
-    let res = conn.query(r, |row| {
-        if pins.iter().any(|p| quicksearch_client::frecency::eq_path(&p.path, &row.path)) {
-            return Ok(());
+    let mut attempt = 0;
+    let header = loop {
+        let res = conn.query(r, |row| {
+            if pins.iter().any(|p| quicksearch_client::frecency::eq_path(&p.path, &row.path)) {
+                return Ok(());
+            }
+            if shown >= max {
+                return Err(io::Error::other("enough rows")); // stops reading
+            }
+            shown += 1;
+            print(&mut w, row).inspect_err(|e| {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    write_err = Some(io::Error::new(e.kind(), e.to_string()));
+                }
+            })
+        });
+        attempt += 1;
+        if attempt == 1 && quicksearch_client::is_not_ready(&res) {
+            if let Err(e) = ready(&mut conn) {
+                return fail(e);
+            }
+            continue;
         }
-        if shown >= max {
-            return Err(io::Error::other("enough rows")); // stops reading
+        match res {
+            Ok(h) => break h,
+            Err(e) => return fail(e),
         }
-        shown += 1;
-        print(&mut w, row)
-    });
-    let header = match res {
-        Ok(h) => h,
-        Err(e) => return fail(e),
     };
-    let _ = (|| -> io::Result<()> {
+    if let Some(e) = write_err {
+        return write_failed(e);
+    }
+    let flushed = (|| -> io::Result<()> {
         if r.options.count_only {
             writeln!(w, "{}", header.total)?;
         }
         w.flush()
     })();
+    if let Err(e) = flushed {
+        return write_failed(e);
+    }
     if cli.stats {
         eprintln!("{} matches, {} shown, {:.2} ms in the service", group(header.total), shown, header.elapsed_us as f64 / 1000.0);
     }
     ExitCode::SUCCESS
+}
+
+/// Output couldn't be written (a full disk, say): exit with an error so a script doesn't take
+/// a cut-off export as complete. A reader that closed early (broken pipe) isn't an error.
+#[cfg(windows)]
+fn write_failed(e: io::Error) -> ExitCode {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("qs: couldn't write the results: {e}");
+    ExitCode::from(5)
 }
 
 #[cfg(not(windows))]

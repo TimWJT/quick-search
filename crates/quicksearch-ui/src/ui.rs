@@ -856,7 +856,7 @@ fn end_divider_drag() {
     if with(|a| {
         let was = a.col_drag.take().is_some();
         if was {
-            a.settings_mtime = a.settings.save();
+            save_settings(a);
         }
         was
     })
@@ -1238,7 +1238,7 @@ fn undo_redo(hwnd: HWND, redo: bool) {
         let rect = a.settings.rect;
         let old = std::mem::replace(&mut a.settings, Settings { rect, ..target.settings.clone() });
         if a.settings != old {
-            a.settings_mtime = a.settings.save();
+            save_settings(a);
         }
         a.date_filter = target.date;
         a.size_filter = target.size;
@@ -1394,6 +1394,21 @@ fn hide(hwnd: HWND) {
     }
 }
 
+/// Writes the settings file. If that fails, the settings stay as they are in the window (and
+/// are written again with the next change) and the status line says so.
+fn save_settings(a: &mut App) {
+    match a.settings.save() {
+        Ok(t) => a.settings_mtime = Some(t),
+        Err(e) => {
+            a.toast = Some(format!("Couldn't save your settings ({e}). They'll be saved with your next change."));
+            unsafe {
+                let _ = InvalidateRect(Some(a.hwnd), Some(&a.chrome.toast), false);
+                SetTimer(Some(a.hwnd), TIMER_TOAST, 3 * TOAST_MS, None);
+            }
+        }
+    }
+}
+
 fn remember_rect(hwnd: HWND) {
     sync_settings_from_disk(hwnd);
     unsafe {
@@ -1405,7 +1420,7 @@ fn remember_rect(hwnd: HWND) {
             let r = wp.rcNormalPosition;
             with(|a| {
                 a.settings.rect = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
-                a.settings_mtime = a.settings.save();
+                save_settings(a);
             });
         }
     }
@@ -1496,7 +1511,7 @@ fn zoom(hwnd: HWND, step: i32) {
             return None;
         }
         a.settings.zoom = z;
-        a.settings_mtime = a.settings.save();
+        save_settings(a);
         Some(z)
     })
     .flatten() else {
@@ -2345,9 +2360,14 @@ fn take_update_event(hwnd: HWND) {
                     show_update_balloon(hwnd, v);
                 }
             }
-            Ok(_) => {
+            Ok(Some(_)) => {
                 if manual {
                     msg_box(hwnd, &format!("You're on the latest version (v{}).", updater::current()), MB_OK | MB_ICONINFORMATION);
+                }
+            }
+            Ok(None) => {
+                if manual {
+                    msg_box(hwnd, "No version of Quick Search is published yet.", MB_OK | MB_ICONINFORMATION);
                 }
             }
             Err(e) => {

@@ -35,7 +35,7 @@ Install and start the service (run in an **elevated / admin PowerShell**):
 .\target\release\quicksearch-service.exe --install
 ```
 
-This copies `quicksearch-service.exe`, `qs.exe`, and `quicksearch.exe` into `C:\Program Files\QuickSearch\` and registers the `QuickSearch` auto-start Windows service.
+This copies `quicksearch-service.exe`, `qs.exe`, and `quicksearch.exe` into `C:\Program Files\QuickSearch\` and registers the `QuickSearch` Windows service. It starts on demand, not with Windows: the window starts it when it opens and stops it on tray Quit, and `qs` starts it if it isn't running.
 
 To uninstall (admin PowerShell):
 

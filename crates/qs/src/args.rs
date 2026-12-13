@@ -67,7 +67,7 @@ Testing without the service (admin terminal):
   -h, --help          Show this help
   -V, --version       Show the version
 
-Exit codes: 0 ok, 2 bad arguments, 3 Quick Search not available, 4 bad query.";
+Exit codes: 0 ok, 2 bad arguments, 3 Quick Search not available, 4 bad query, 5 output not written.";
 
 fn parse_sort(s: &str) -> Option<Sort> {
     let s = s.to_ascii_lowercase();

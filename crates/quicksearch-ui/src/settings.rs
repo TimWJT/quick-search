@@ -421,17 +421,43 @@ impl Settings {
         text
     }
 
-    pub fn save(&self) -> Option<std::time::SystemTime> {
-        let p = path()?;
-        let text = self.to_text();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(tmp, &p);
-        }
-        std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
+    /// Writes the settings file and returns its new modified time, or why it couldn't.
+    pub fn save(&self) -> Result<std::time::SystemTime, String> {
+        let p = path().ok_or("no settings folder")?;
+        save_to(&p, &self.to_text()).map_err(|e| e.to_string())
+    }
+}
+
+/// Writes `text` to `p` through a temp file, so a failed write never leaves half a file.
+fn save_to(p: &std::path::Path, text: &str) -> std::io::Result<std::time::SystemTime> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    if let Err(e) = std::fs::rename(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::metadata(p)?.modified()
+}
+
+#[cfg(test)]
+mod save_tests {
+    #[test]
+    fn a_failed_save_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("qs-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("window.ini");
+        assert!(super::save_to(&p, "a=1").is_ok());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a=1");
+        // The target is a folder: the rename fails, and so does the save.
+        let blocked = dir.join("blocked.ini");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(super::save_to(&blocked, "a=2").is_err());
+        assert!(!dir.join("blocked.tmp").exists(), "the temp file is cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

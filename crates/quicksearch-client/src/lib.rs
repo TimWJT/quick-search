@@ -16,5 +16,5 @@ pub mod pin;
 pub mod service;
 
 #[cfg(windows)]
-pub use conn::{ClientError, Conn};
+pub use conn::{ClientError, Conn, is_not_ready};
 pub use frecency::Frecency;

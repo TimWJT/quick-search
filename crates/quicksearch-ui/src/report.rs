@@ -118,13 +118,19 @@ fn reg_dword(key: &str, name: &str) -> Option<u32> {
 
 /// The text the "Copy problem report" button puts on the clipboard.
 pub fn problem_report() -> String {
+    let status = quicksearch_client::Conn::open().and_then(|mut c| c.status()).map_err(|e| e.to_string());
+    build_report(&windows_version(), status, crash_tail(REPORT_LINES))
+}
+
+/// The report from its parts. File and folder paths are taken out (a panic message can name a
+/// file), keeping only the name of a Quick Search source file, so the report holds no file names.
+fn build_report(windows: &str, status: Result<quicksearch_proto::StatusReply, String>, crash: Option<String>) -> String {
     let mut out = format!(
         "Quick Search problem report\nWindow: {}\nWindows: {}\nTime: {}\n",
         env!("CARGO_PKG_VERSION"),
-        windows_version(),
+        windows,
         crate::fmt_utc_now()
     );
-    let status = quicksearch_client::Conn::open().and_then(|mut c| c.status());
     match status {
         Ok(s) => {
             out += &format!("Service: {}, {} entries, {} MB\n", s.service_version, s.total_entries, s.memory_bytes >> 20);
@@ -133,13 +139,42 @@ pub fn problem_report() -> String {
                 out += &format!("  {} {} {:?}: {} entries{detail}\n", v.root, v.filesystem, v.state, v.entries);
             }
         }
-        Err(e) => out += &format!("Service: not answering: {e}\n"),
+        Err(e) => out += &format!("Service: not answering: {}\n", scrub(&e)),
     }
-    match crash_tail(REPORT_LINES) {
-        Some(t) if !t.trim().is_empty() => out += &format!("\nLast crashes (end of crash.log):\n{t}\n"),
+    match crash {
+        Some(t) if !t.trim().is_empty() => out += &format!("\nLast crashes (end of crash.log):\n{}\n", scrub(&t)),
         _ => out += "\nNo crashes logged.\n",
     }
     out
+}
+
+/// Replaces every Windows path in `text` with `<path>`, except a Rust source file, which keeps
+/// just its name and line (`…\\ui.rs:120`): enough to find a crash, nothing about your files.
+fn scrub(text: &str) -> String {
+    let user = std::env::var("USERNAME").ok().filter(|u| u.len() >= 2);
+    text.lines()
+        .map(|line| {
+            let line: Vec<String> = line.split(' ').map(scrub_word).collect();
+            let line = line.join(" ");
+            match &user {
+                Some(u) => line.replace(u.as_str(), "<user>"),
+                None => line,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn scrub_word(w: &str) -> String {
+    let is_path = w.contains('\\') || w.as_bytes().windows(3).any(|b| b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/');
+    if !is_path {
+        return w.to_owned();
+    }
+    let lead: String = w.chars().take_while(|c| matches!(c, '"' | '\'' | '(' | '[' | '<' | '`')).collect();
+    let body = &w[lead.len()..];
+    let last = body.rsplit(['\\', '/']).next().unwrap_or("");
+    let name = last.split(':').next().unwrap_or("");
+    if name.ends_with(".rs") && name.len() > 3 { format!("{lead}…\\{last}") } else { format!("{lead}<path>") }
 }
 
 #[cfg(test)]
@@ -148,10 +183,25 @@ mod tests {
 
     #[test]
     fn report_has_versions_and_windows() {
-        let r = problem_report();
-        println!("{r}");
+        // Built from fixtures: a unit test mustn't start the installed service or read the
+        // real crash log.
+        let r = build_report("Windows 11 Home 24H2 (build 26100.1)", Err("not running".into()), None);
         assert!(r.starts_with("Quick Search problem report"));
+        assert!(r.contains("Windows 11") && r.contains("No crashes logged"));
         assert!(windows_version().contains("(build "), "{}", windows_version());
+    }
+
+    #[test]
+    fn report_holds_no_file_paths() {
+        let crash = "---- 2026-12-13 Quick Search 2.3.0 crashed on thread 'main' at crates\\quicksearch-ui\\src\\ui.rs:120\n\
+                     couldn't open D:\\Secret\\plan.docx: denied (\"\\\\server\\share\\x.txt\") and C:/Users/x/notes.md\n\
+                     at C:\\Users\\x\\.cargo\\registry\\src\\lib.rs:5:9";
+        let r = build_report("Windows", Err(r"pipe \\.\pipe\QuickSearch: denied".into()), Some(crash.into()));
+        for leak in ["Secret", "plan.docx", "server", "x.txt", "notes.md", "Users", "registry"] {
+            assert!(!r.contains(leak), "{leak} leaked:\n{r}");
+        }
+        assert!(r.contains("…\\ui.rs:120") && r.contains("…\\lib.rs:5:9"), "{r}");
+        assert!(r.contains("<path>"));
     }
 
     #[test]

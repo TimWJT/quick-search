@@ -1812,7 +1812,7 @@ pub(super) fn change(main: HWND, f: impl FnOnce(&mut Settings)) {
         let old = a.settings.clone();
         f(&mut a.settings);
         if a.settings != old {
-            a.settings_mtime = a.settings.save();
+            super::save_settings(a);
         }
         old
     }) else {
